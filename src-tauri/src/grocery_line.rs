@@ -108,4 +108,21 @@ mod tests {
         // ~10.6k unserved, retention e^(-2.88) ~ 5.6% -> ~10k walk out.
         assert!(overwhelmed.shoppers_abandoned > 5000);
     }
+
+    #[test]
+    fn test_grocery_line_poisson_and_short_window_branches() {
+        // Regular lane over 8h: lambda = 1/60 (~480 arrivals <= 1000 -> Poisson branch),
+        // E[S] = 30s (capacity ~960), gold_per_shopper = 2.0 (~960 gold).
+        let regular = calculate_grocery_line_offline(28800.0, 1.0 / 60.0, 20.0, 3.0, 3, 2.0);
+        assert!(regular.shoppers_served > 350 && regular.shoppers_served < 650);
+        assert!((regular.gold_earned - regular.shoppers_served as f64 * 2.0).abs() < 1e-9);
+        assert_eq!(regular.time_simulated_seconds, 28800.0);
+
+        // Short 60s window with 0 arrivals: expected_served = 2 <= 100 (deterministic branch).
+        let short = calculate_grocery_line_offline(60.0, 0.0, 20.0, 3.0, 5, 2.0);
+        assert_eq!(short.shoppers_served, 2);
+        assert_eq!(short.gold_earned, 4.0);
+        assert_eq!(short.new_queue_length, 3);
+        assert_eq!(short.shoppers_abandoned, 0);
+    }
 }

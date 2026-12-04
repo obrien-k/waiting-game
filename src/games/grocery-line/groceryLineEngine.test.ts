@@ -7,6 +7,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import {
   tick,
+  reset,
   hydrateState,
   getInitialState,
   getParams,
@@ -108,5 +109,43 @@ describe("grocery-line hydration", () => {
     expect(s.queueLength).toBe(12);
     expect(s.pendingOfflineGold).toBe(0);
     expect(Number.isFinite(s.totalServed)).toBe(true);
+  });
+});
+
+describe("grocery-line tick and reset", () => {
+  it("ticks throughput and pays goldPerShopper with 0 crystals", () => {
+    const start = getInitialState(); // regular: lambda = 1/60, E[S] = 30s (mu = 1/30), gold = 2
+    const { next, goldEarned, crystalsEarned } = tick(start, 30_000);
+    expect(crystalsEarned).toBe(0);
+    // In 30s: 0.5 arrivals, 1.0 served -> queueLength 3 + 0.5 - 1 = 2.5, gold = 2.0
+    expect(next.totalServed).toBeCloseTo(1);
+    expect(next.queueLength).toBeCloseTo(2.5);
+    expect(goldEarned).toBeCloseTo(2);
+  });
+
+  it("caps served at available queue + arrivals when queue is empty", () => {
+    const empty: GroceryLineState = { ...getInitialState(), queueLength: 0 };
+    const { next, goldEarned } = tick(empty, 1_000);
+    const p = getParams(empty);
+    expect(next.queueLength).toBe(0);
+    expect(next.totalServed).toBeCloseTo(p.arrivalRate);
+    expect(goldEarned).toBeCloseTo(p.arrivalRate * p.goldPerShopper);
+  });
+
+  it("reset clears run stats while preserving owned upgrades and active lane", () => {
+    const dirty: GroceryLineState = {
+      queueLength: 42,
+      totalServed: 1500,
+      abandoned: 12,
+      lastSaveAt: 1234,
+      ownedUpgradeIds: ["lane-regular", "lane-express", "bagger"],
+      activeLaneId: "express",
+    };
+    const r = reset(dirty);
+    expect(r.queueLength).toBe(3);
+    expect(r.totalServed).toBe(0);
+    expect(r.abandoned).toBe(0);
+    expect(r.ownedUpgradeIds).toEqual(["lane-regular", "lane-express", "bagger"]);
+    expect(r.activeLaneId).toBe("express");
   });
 });
