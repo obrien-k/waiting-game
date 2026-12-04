@@ -2,9 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import type { MiniGamePlugin, PluginComponentProps } from "@/engine/types";
 import { useHubStore } from "@/store/hubStore";
 import { saveGame, loadGame } from "@/engine/saveLoad";
-import { broadcastTick, emitGoldEarned, emitCrystalEarned, emitArtifactEarned } from "@/engine/eventBus";
-import { PLUGIN_LIMITS } from "@/engine/pluginValidation";
-import { GameTicker } from "@/engine/ticker";
+import { usePluginTicker } from "./usePluginTicker";
 import { canPurchaseUpgrade, purchaseUpgrade, getOwnedInstances, getUpgradeCost, getUpgradeLevel } from "@/engine/upgradeSystem";
 import { DevCheatPanel } from "@/components/DevCheatPanel";
 
@@ -39,20 +37,7 @@ export function InlineGameShell({ plugin }: Props) {
     });
   }, [plugin]);
 
-  useEffect(() => {
-    if (!loaded) return;
-    const ticker = new GameTicker((deltaMs) => {
-      const { next, goldEarned, crystalsEarned, artifactId } = plugin.tick(stateRef.current, deltaMs);
-      stateRef.current = next;
-      setState(next);
-      broadcastTick(plugin.id, next);
-      if (goldEarned > 0) emitGoldEarned(plugin.id, Math.min(goldEarned, PLUGIN_LIMITS.goldPerTickMax));
-      if (crystalsEarned > 0) emitCrystalEarned(plugin.id);
-      if (artifactId) emitArtifactEarned(plugin.id, `${plugin.id}:${artifactId}`, 1);
-    });
-    ticker.start();
-    return () => ticker.stop();
-  }, [loaded, plugin]);
+  usePluginTicker(plugin, loaded, stateRef, setState);
 
   useEffect(() => {
     if (!loaded) return;

@@ -17,6 +17,12 @@ Tracked as GitHub issues — see the [Steam/Workshop readiness milestone](https:
 - Asset-location convention (`src/assets/` vs `src-tauri/resources/`).
 - Derive the UI version footer (`HubApp.tsx`) from the package manifest so it stops drifting on each release.
 
+## [0.3.3] - 2026-12-04
+
+### Fixed
+
+- **Game timers now catch up after OS sleep or idle throttling.** `GameTicker` detects gaps larger than `MAX_DELTA_MS` (5 s) and routes them through `plugin.hydrateState` via a shared `usePluginTicker` hook instead of clamping the missed time to 5 seconds.
+
 ## [0.3.2] - 2026-12-04
 
 ### Changed

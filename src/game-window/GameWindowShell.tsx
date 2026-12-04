@@ -4,9 +4,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { MiniGamePlugin, PluginComponentProps } from "@/engine/types";
 import { useHubStore, startHubStateSync } from "@/store/hubStore";
 import { saveGame, loadGame } from "@/engine/saveLoad";
-import { broadcastTick, emitGoldEarned, emitCrystalEarned, emitArtifactEarned, emitWindowClosed } from "@/engine/eventBus";
-import { PLUGIN_LIMITS } from "@/engine/pluginValidation";
-import { GameTicker } from "@/engine/ticker";
+import { emitWindowClosed } from "@/engine/eventBus";
+import { usePluginTicker } from "./usePluginTicker";
 import { canPurchaseUpgrade, purchaseUpgrade, getOwnedInstances, getUpgradeCost, getUpgradeLevel } from "@/engine/upgradeSystem";
 import { GameErrorBoundary } from "./GameErrorBoundary";
 import { DevCheatPanel } from "@/components/DevCheatPanel";
@@ -23,7 +22,6 @@ export function GameWindowShell({ plugin }: Props) {
   const [state, setState] = useState<unknown>(() => plugin.getInitialState());
   const [alwaysOnTop, setAlwaysOnTop] = useState(true);
   const [loaded, setLoaded] = useState(false);
-  const tickerRef = useRef<GameTicker | null>(null);
   const stateRef = useRef<unknown>(state);
   const goldBalance = useHubStore((s) => s.gold.balance);
   const goldBalanceRef = useRef(goldBalance);
@@ -52,29 +50,7 @@ export function GameWindowShell({ plugin }: Props) {
   }, [plugin]);
 
   // Start tick loop after hydration
-  useEffect(() => {
-    if (!loaded) return;
-
-    const ticker = new GameTicker((deltaMs) => {
-      const { next, goldEarned, crystalsEarned, artifactId } = plugin.tick(stateRef.current, deltaMs);
-      stateRef.current = next;
-      setState(next);
-      broadcastTick(plugin.id, next);
-      if (goldEarned > 0) {
-        emitGoldEarned(plugin.id, Math.min(goldEarned, PLUGIN_LIMITS.goldPerTickMax));
-      }
-      if (crystalsEarned > 0) {
-        emitCrystalEarned(plugin.id);
-      }
-      if (artifactId) {
-        emitArtifactEarned(plugin.id, `${plugin.id}:${artifactId}`, 1);
-      }
-    });
-
-    ticker.start();
-    tickerRef.current = ticker;
-    return () => ticker.stop();
-  }, [loaded, plugin]);
+  usePluginTicker(plugin, loaded, stateRef, setState);
 
   // Auto-save every 30s
   useEffect(() => {
