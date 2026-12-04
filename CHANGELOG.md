@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Planned
+
+Tracked as GitHub issues — see the [Steam/Workshop readiness milestone](https://github.com/obrien-k/waiting-game/issues):
+
+- Dynamic `AppData/plugins` loader (remaining half of #3) — scan bundles and register them via `parseManifest`; the sandbox, broker, and `plugin://` protocol are already in place.
+- `steam` Cargo feature, optional `steamworks` dependency, and `src-tauri/src/steam/` skeleton.
+- `tauri-plugin-single-instance` for Steam relaunch / overlay.
+- Asset-location convention (`src/assets/` vs `src-tauri/resources/`).
+- Derive the UI version footer (`HubApp.tsx`) from the package manifest so it stops drifting on each release.
+
+## [0.3.2] - 2026-12-04
+
 ### Changed
 
 - **Waiting in Line is now a grocery checkout** (was an amusement park). Same M/G/1 queue, less to manage: three lanes on the "what" axis (Regular / Express / Self-Checkout) and two permanent "how" upgrades (Bagger, Weekly Ad). Payouts cut roughly 30× (Regular ≈ 120 gold/hr, max ≈ 400/hr) — it's a Wait, not a money printer. Heat index, the Shade Canopy, and ride-themed copy are gone; the UI shows one "how busy" bar and a plain-language status line instead of ρ and rate chips. Code moved to `src/games/grocery-line/`; the plugin id stays `amusement-park` (frozen per ADR 0003). Rust command renamed `calculate_grocery_line_offline` and drops the `heat_index` param.
@@ -18,16 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Migration
 
 - Amusement-park saves keep their queue length and served/abandoned counts, but ride and ride-upgrade purchases don't carry over; everyone restarts on the Regular Lane.
-
-### Planned
-
-Tracked as GitHub issues — see the [Steam/Workshop readiness milestone](https://github.com/obrien-k/waiting-game/issues):
-
-- Dynamic `AppData/plugins` loader (remaining half of #3) — scan bundles and register them via `parseManifest`; the sandbox, broker, and `plugin://` protocol are already in place.
-- `steam` Cargo feature, optional `steamworks` dependency, and `src-tauri/src/steam/` skeleton.
-- `tauri-plugin-single-instance` for Steam relaunch / overlay.
-- Asset-location convention (`src/assets/` vs `src-tauri/resources/`).
-- Derive the UI version footer (`HubApp.tsx`) from the package manifest so it stops drifting on each release.
 
 ## [0.3.0] - 2026-07-05
 
