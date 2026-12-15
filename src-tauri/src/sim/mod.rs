@@ -1,3 +1,6 @@
+pub mod grocery_line;
+pub mod paint_dry;
+pub mod plant_grow;
 pub mod water_boil;
 
 use serde::{Deserialize, Serialize};
@@ -9,10 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::state::HubStateData;
+use crate::state::{ArtifactEntry, HubStateData};
 use crate::timekeeping::{
     atomic_write_json, Clock, ElapsedKind, SystemClock, Timekeeper, OFFLINE_SIM_CAP_MS,
 };
+use grocery_line::GroceryLineState;
+use paint_dry::PaintDryState;
+use plant_grow::PlantGrowState;
 use water_boil::WaterBoilState;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -20,8 +26,18 @@ use water_boil::WaterBoilState;
 pub struct RuntimeGames {
     #[serde(default, rename = "water-boil")]
     pub water_boil: WaterBoilState,
+    #[serde(default, rename = "paint-dry")]
+    pub paint_dry: PaintDryState,
+    #[serde(default, rename = "plant-grow")]
+    pub plant_grow: PlantGrowState,
+    #[serde(default, rename = "amusement-park")]
+    pub amusement_park: GroceryLineState,
     #[serde(default, rename = "dev-instant")]
     pub dev_instant: Option<WaterBoilState>,
+    #[serde(default, rename = "dev-paint")]
+    pub dev_paint: Option<PaintDryState>,
+    #[serde(default, rename = "dev-plant")]
+    pub dev_plant: Option<PlantGrowState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -106,6 +122,29 @@ impl RuntimeInner {
         changed
     }
 
+    fn credit_artifacts(&mut self, artifacts: &HashMap<String, u32>, now_wall_ms: u64) -> bool {
+        if artifacts.is_empty() {
+            return false;
+        }
+        let now = now_wall_ms as f64;
+        for (id, count) in artifacts {
+            let entry = self
+                .data
+                .hub
+                .artifacts
+                .entries
+                .entry(id.clone())
+                .or_insert_with(|| ArtifactEntry {
+                    count: 0,
+                    first_acquired_at: now,
+                    last_acquired_at: now,
+                });
+            entry.count += count;
+            entry.last_acquired_at = now;
+        }
+        true
+    }
+
     /// Reconciles offline time from `last_accounted_wall_ms` to `now_wall_ms` (capped at 8h).
     pub fn reconcile_offline(&mut self, clock: &dyn Clock) -> Vec<OfflineSummary> {
         let now_wall = clock.now_wall_ms();
@@ -130,6 +169,61 @@ impl RuntimeInner {
                     game_id: "water-boil".to_string(),
                     gold_earned: res.gold_earned,
                     crystals_earned: res.crystals_earned,
+                    artifacts: HashMap::new(),
+                    elapsed_ms,
+                });
+            }
+        }
+
+        if self.is_game_unlocked("paint-dry") {
+            let res = self
+                .data
+                .games
+                .paint_dry
+                .simulate_auto_reset(elapsed_ms, now_wall);
+            if res.gold_earned > 0.0 || res.crystals_earned > 0 {
+                self.credit_rewards(res.gold_earned, res.crystals_earned);
+                summaries.push(OfflineSummary {
+                    game_id: "paint-dry".to_string(),
+                    gold_earned: res.gold_earned,
+                    crystals_earned: res.crystals_earned,
+                    artifacts: HashMap::new(),
+                    elapsed_ms,
+                });
+            }
+        }
+
+        if self.is_game_unlocked("plant-grow") {
+            let res = self
+                .data
+                .games
+                .plant_grow
+                .simulate_auto_reset(elapsed_ms, now_wall);
+            if res.gold_earned > 0.0 || res.crystals_earned > 0 || !res.artifacts.is_empty() {
+                self.credit_rewards(res.gold_earned, res.crystals_earned);
+                self.credit_artifacts(&res.artifacts, now_wall);
+                summaries.push(OfflineSummary {
+                    game_id: "plant-grow".to_string(),
+                    gold_earned: res.gold_earned,
+                    crystals_earned: res.crystals_earned,
+                    artifacts: res.artifacts,
+                    elapsed_ms,
+                });
+            }
+        }
+
+        if self.is_game_unlocked("amusement-park") {
+            let res = self
+                .data
+                .games
+                .amusement_park
+                .simulate_offline(elapsed_ms, now_wall);
+            if res.gold_earned > 0.0 {
+                self.credit_rewards(res.gold_earned, 0);
+                summaries.push(OfflineSummary {
+                    game_id: "amusement-park".to_string(),
+                    gold_earned: res.gold_earned,
+                    crystals_earned: 0,
                     artifacts: HashMap::new(),
                     elapsed_ms,
                 });
@@ -201,6 +295,94 @@ impl RuntimeInner {
             changed_games.push("water-boil".to_string());
         }
 
+        // paint-dry
+        if self.is_game_unlocked("paint-dry") {
+            let open = self.open_game_windows.contains("paint-dry");
+            let res = if (is_sleep || !open) && (is_sleep || self.data.games.paint_dry.is_complete) {
+                self.data
+                    .games
+                    .paint_dry
+                    .simulate_auto_reset(step.delta_ms, now_wall)
+            } else {
+                let r = self.data.games.paint_dry.tick(step.delta_ms, now_wall);
+                if !open && self.data.games.paint_dry.is_complete {
+                    self.data.games.paint_dry.reset(now_wall);
+                }
+                r
+            };
+            if self.credit_rewards(res.gold_earned, res.crystals_earned) {
+                hub_changed = true;
+            }
+            if is_sleep && (res.gold_earned > 0.0 || res.crystals_earned > 0) {
+                sleep_summaries.push(OfflineSummary {
+                    game_id: "paint-dry".to_string(),
+                    gold_earned: res.gold_earned,
+                    crystals_earned: res.crystals_earned,
+                    artifacts: HashMap::new(),
+                    elapsed_ms: step.delta_ms.min(OFFLINE_SIM_CAP_MS),
+                });
+            }
+            changed_games.push("paint-dry".to_string());
+        }
+
+        // plant-grow
+        if self.is_game_unlocked("plant-grow") {
+            let open = self.open_game_windows.contains("plant-grow");
+            let res = if (is_sleep || !open) && (is_sleep || self.data.games.plant_grow.is_complete) {
+                self.data
+                    .games
+                    .plant_grow
+                    .simulate_auto_reset(step.delta_ms, now_wall)
+            } else {
+                let r = self.data.games.plant_grow.tick(step.delta_ms, now_wall);
+                if !open && self.data.games.plant_grow.is_complete {
+                    self.data.games.plant_grow.reset(now_wall);
+                }
+                r
+            };
+            if self.credit_rewards(res.gold_earned, res.crystals_earned) {
+                hub_changed = true;
+            }
+            if self.credit_artifacts(&res.artifacts, now_wall) {
+                hub_changed = true;
+            }
+            if is_sleep && (res.gold_earned > 0.0 || res.crystals_earned > 0 || !res.artifacts.is_empty()) {
+                sleep_summaries.push(OfflineSummary {
+                    game_id: "plant-grow".to_string(),
+                    gold_earned: res.gold_earned,
+                    crystals_earned: res.crystals_earned,
+                    artifacts: res.artifacts,
+                    elapsed_ms: step.delta_ms.min(OFFLINE_SIM_CAP_MS),
+                });
+            }
+            changed_games.push("plant-grow".to_string());
+        }
+
+        // amusement-park (Waiting in Line / grocery-line)
+        if self.is_game_unlocked("amusement-park") {
+            let res = if is_sleep {
+                self.data
+                    .games
+                    .amusement_park
+                    .simulate_offline(step.delta_ms, now_wall)
+            } else {
+                self.data.games.amusement_park.tick(step.delta_ms, now_wall)
+            };
+            if self.credit_rewards(res.gold_earned, 0) {
+                hub_changed = true;
+            }
+            if is_sleep && res.gold_earned > 0.0 {
+                sleep_summaries.push(OfflineSummary {
+                    game_id: "amusement-park".to_string(),
+                    gold_earned: res.gold_earned,
+                    crystals_earned: 0,
+                    artifacts: HashMap::new(),
+                    elapsed_ms: step.delta_ms.min(OFFLINE_SIM_CAP_MS),
+                });
+            }
+            changed_games.push("amusement-park".to_string());
+        }
+
         // dev-instant (debug only)
         #[cfg(debug_assertions)]
         if let Some(dev_wb) = self.data.games.dev_instant.as_mut() {
@@ -232,6 +414,9 @@ impl RuntimeInner {
     pub fn game_state_json(&mut self, game_id: &str) -> Option<serde_json::Value> {
         match game_id {
             "water-boil" => serde_json::to_value(&self.data.games.water_boil).ok(),
+            "paint-dry" => serde_json::to_value(&self.data.games.paint_dry).ok(),
+            "plant-grow" => serde_json::to_value(&self.data.games.plant_grow).ok(),
+            "amusement-park" => serde_json::to_value(&self.data.games.amusement_park).ok(),
             #[cfg(debug_assertions)]
             "dev-instant" => {
                 let entry = self.data.games.dev_instant.get_or_insert_with(|| WaterBoilState {
@@ -239,6 +424,28 @@ impl RuntimeInner {
                     ..Default::default()
                 });
                 entry.heater_watts = 50_000.0;
+                serde_json::to_value(entry).ok()
+            }
+            #[cfg(debug_assertions)]
+            "dev-paint" => {
+                let entry = self.data.games.dev_paint.get_or_insert_with(|| PaintDryState {
+                    air_velocity: 1000.0,
+                    rel_humidity: 0.0,
+                    film_temp_c: 95.0,
+                    ..Default::default()
+                });
+                entry.air_velocity = 1000.0;
+                entry.rel_humidity = 0.0;
+                entry.film_temp_c = 95.0;
+                serde_json::to_value(entry).ok()
+            }
+            #[cfg(debug_assertions)]
+            "dev-plant" => {
+                let entry = self.data.games.dev_plant.get_or_insert_with(|| PlantGrowState {
+                    condition_multiplier: 100.0,
+                    ..Default::default()
+                });
+                entry.condition_multiplier = 100.0;
                 serde_json::to_value(entry).ok()
             }
             _ => None,
@@ -359,13 +566,41 @@ fn load_or_migrate(data_dir: &PathBuf, state_path: &PathBuf, now_wall_ms: u64) -
         }
     }
 
-    if let Ok(wb_str) = fs::read_to_string(data_dir.join("saves").join("water-boil.json")) {
-        if let Ok(wb) = serde_json::from_str::<WaterBoilState>(&wb_str) {
-            if wb.last_save_at > 0 {
-                data.last_accounted_wall_ms = wb.last_save_at;
-            }
+    let saves_dir = data_dir.join("saves");
+    let mut oldest_save: Option<u64> = None;
+    let mut record_ts = |ts: u64| {
+        if ts > 0 {
+            oldest_save = Some(oldest_save.map_or(ts, |m| m.min(ts)));
+        }
+    };
+
+    if let Ok(s) = fs::read_to_string(saves_dir.join("water-boil.json")) {
+        if let Ok(wb) = serde_json::from_str::<WaterBoilState>(&s) {
+            record_ts(wb.last_save_at);
             data.games.water_boil = wb;
         }
+    }
+    if let Ok(s) = fs::read_to_string(saves_dir.join("paint-dry.json")) {
+        if let Ok(pd) = serde_json::from_str::<PaintDryState>(&s) {
+            record_ts(pd.last_save_at);
+            data.games.paint_dry = pd;
+        }
+    }
+    if let Ok(s) = fs::read_to_string(saves_dir.join("plant-grow.json")) {
+        if let Ok(pg) = serde_json::from_str::<PlantGrowState>(&s) {
+            record_ts(pg.last_save_at);
+            data.games.plant_grow = pg;
+        }
+    }
+    if let Ok(s) = fs::read_to_string(saves_dir.join("amusement-park.json")) {
+        if let Ok(gl) = serde_json::from_str::<GroceryLineState>(&s) {
+            record_ts(gl.last_save_at);
+            data.games.amusement_park = gl;
+        }
+    }
+
+    if let Some(ts) = oldest_save {
+        data.last_accounted_wall_ms = ts;
     }
 
     data
@@ -390,11 +625,30 @@ pub fn game_reset(app: AppHandle, game_id: String) -> Result<serde_json::Value, 
         let mut guard = rt.inner.lock().unwrap();
         match game_id.as_str() {
             "water-boil" => guard.data.games.water_boil.reset(now_wall),
+            "paint-dry" => guard.data.games.paint_dry.reset(now_wall),
+            "plant-grow" => guard.data.games.plant_grow.reset(now_wall),
+            "amusement-park" => guard.data.games.amusement_park.reset(now_wall),
             #[cfg(debug_assertions)]
             "dev-instant" => {
                 if let Some(dev_wb) = guard.data.games.dev_instant.as_mut() {
                     dev_wb.reset(now_wall);
                     dev_wb.heater_watts = 50_000.0;
+                }
+            }
+            #[cfg(debug_assertions)]
+            "dev-paint" => {
+                if let Some(dev_pd) = guard.data.games.dev_paint.as_mut() {
+                    dev_pd.reset(now_wall);
+                    dev_pd.air_velocity = 1000.0;
+                    dev_pd.rel_humidity = 0.0;
+                    dev_pd.film_temp_c = 95.0;
+                }
+            }
+            #[cfg(debug_assertions)]
+            "dev-plant" => {
+                if let Some(dev_pg) = guard.data.games.dev_plant.as_mut() {
+                    dev_pg.reset(now_wall);
+                    dev_pg.condition_multiplier = 100.0;
                 }
             }
             _ => return Err(format!("Unsupported game '{game_id}'")),
@@ -426,16 +680,28 @@ pub fn game_select_upgrade(
         let mut guard = rt.inner.lock().unwrap();
         match game_id.as_str() {
             "water-boil" => {
-                if !guard
-                    .data
-                    .games
-                    .water_boil
-                    .owned_upgrade_ids
-                    .contains(&upgrade_id)
-                {
+                if !guard.data.games.water_boil.owned_upgrade_ids.contains(&upgrade_id) {
                     return Err("Upgrade not owned".to_string());
                 }
                 guard.data.games.water_boil.apply_upgrade(&upgrade_id);
+            }
+            "paint-dry" => {
+                if !guard.data.games.paint_dry.owned_upgrade_ids.contains(&upgrade_id) {
+                    return Err("Upgrade not owned".to_string());
+                }
+                guard.data.games.paint_dry.apply_upgrade(&upgrade_id);
+            }
+            "plant-grow" => {
+                if !guard.data.games.plant_grow.owned_upgrade_ids.contains(&upgrade_id) {
+                    return Err("Upgrade not owned".to_string());
+                }
+                guard.data.games.plant_grow.apply_upgrade(&upgrade_id);
+            }
+            "amusement-park" => {
+                if !guard.data.games.amusement_park.owned_upgrade_ids.contains(&upgrade_id) {
+                    return Err("Upgrade not owned".to_string());
+                }
+                guard.data.games.amusement_park.apply_upgrade(&upgrade_id);
             }
             #[cfg(debug_assertions)]
             "dev-instant" => {
@@ -445,6 +711,28 @@ pub fn game_select_upgrade(
                     }
                     dev_wb.apply_upgrade(&upgrade_id);
                     dev_wb.heater_watts = 50_000.0;
+                }
+            }
+            #[cfg(debug_assertions)]
+            "dev-paint" => {
+                if let Some(dev_pd) = guard.data.games.dev_paint.as_mut() {
+                    if !dev_pd.owned_upgrade_ids.contains(&upgrade_id) {
+                        return Err("Upgrade not owned".to_string());
+                    }
+                    dev_pd.apply_upgrade(&upgrade_id);
+                    dev_pd.air_velocity = 1000.0;
+                    dev_pd.rel_humidity = 0.0;
+                    dev_pd.film_temp_c = 95.0;
+                }
+            }
+            #[cfg(debug_assertions)]
+            "dev-plant" => {
+                if let Some(dev_pg) = guard.data.games.dev_plant.as_mut() {
+                    if !dev_pg.owned_upgrade_ids.contains(&upgrade_id) {
+                        return Err("Upgrade not owned".to_string());
+                    }
+                    dev_pg.apply_upgrade(&upgrade_id);
+                    dev_pg.condition_multiplier = 100.0;
                 }
             }
             _ => return Err(format!("Unsupported game '{game_id}'")),
@@ -480,22 +768,33 @@ pub fn game_purchase_upgrade(
         }
         match game_id.as_str() {
             "water-boil" => {
-                if !guard
-                    .data
-                    .games
-                    .water_boil
-                    .owned_upgrade_ids
-                    .contains(&upgrade_id)
-                {
+                if !guard.data.games.water_boil.owned_upgrade_ids.contains(&upgrade_id) {
                     guard.data.hub.gold.balance -= cost;
-                    guard
-                        .data
-                        .games
-                        .water_boil
-                        .owned_upgrade_ids
-                        .push(upgrade_id.clone());
+                    guard.data.games.water_boil.owned_upgrade_ids.push(upgrade_id.clone());
                 }
                 guard.data.games.water_boil.apply_upgrade(&upgrade_id);
+            }
+            "paint-dry" => {
+                if !guard.data.games.paint_dry.owned_upgrade_ids.contains(&upgrade_id) {
+                    guard.data.hub.gold.balance -= cost;
+                    guard.data.games.paint_dry.owned_upgrade_ids.push(upgrade_id.clone());
+                }
+                guard.data.games.paint_dry.apply_upgrade(&upgrade_id);
+            }
+            "plant-grow" => {
+                if !guard.data.games.plant_grow.owned_upgrade_ids.contains(&upgrade_id) {
+                    guard.data.hub.gold.balance -= cost;
+                    guard.data.games.plant_grow.owned_upgrade_ids.push(upgrade_id.clone());
+                }
+                guard.data.games.plant_grow.apply_upgrade(&upgrade_id);
+            }
+            "amusement-park" => {
+                let is_repeatable = matches!(upgrade_id.as_str(), "bagger" | "weekly-ad");
+                if is_repeatable || !guard.data.games.amusement_park.owned_upgrade_ids.contains(&upgrade_id) {
+                    guard.data.hub.gold.balance -= cost;
+                    guard.data.games.amusement_park.owned_upgrade_ids.push(upgrade_id.clone());
+                }
+                guard.data.games.amusement_park.apply_upgrade(&upgrade_id);
             }
             #[cfg(debug_assertions)]
             "dev-instant" => {
@@ -510,6 +809,38 @@ pub fn game_purchase_upgrade(
                 }
                 dev_wb.apply_upgrade(&upgrade_id);
                 dev_wb.heater_watts = 50_000.0;
+            }
+            #[cfg(debug_assertions)]
+            "dev-paint" => {
+                let data = &mut guard.data;
+                let dev_pd = data.games.dev_paint.get_or_insert_with(|| PaintDryState {
+                    air_velocity: 1000.0,
+                    rel_humidity: 0.0,
+                    film_temp_c: 95.0,
+                    ..Default::default()
+                });
+                if !dev_pd.owned_upgrade_ids.contains(&upgrade_id) {
+                    data.hub.gold.balance -= cost;
+                    dev_pd.owned_upgrade_ids.push(upgrade_id.clone());
+                }
+                dev_pd.apply_upgrade(&upgrade_id);
+                dev_pd.air_velocity = 1000.0;
+                dev_pd.rel_humidity = 0.0;
+                dev_pd.film_temp_c = 95.0;
+            }
+            #[cfg(debug_assertions)]
+            "dev-plant" => {
+                let data = &mut guard.data;
+                let dev_pg = data.games.dev_plant.get_or_insert_with(|| PlantGrowState {
+                    condition_multiplier: 100.0,
+                    ..Default::default()
+                });
+                if !dev_pg.owned_upgrade_ids.contains(&upgrade_id) {
+                    data.hub.gold.balance -= cost;
+                    dev_pg.owned_upgrade_ids.push(upgrade_id.clone());
+                }
+                dev_pg.apply_upgrade(&upgrade_id);
+                dev_pg.condition_multiplier = 100.0;
             }
             _ => return Err(format!("Unsupported game '{game_id}'")),
         }
