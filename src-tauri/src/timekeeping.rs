@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,11 +50,13 @@ impl Clock for SystemClock {
 }
 
 /// Deterministic mock clock for unit and regression tests.
+#[cfg(test)]
 pub struct MockClock {
     mono_ms: AtomicU64,
     wall_ms: AtomicU64,
 }
 
+#[cfg(test)]
 impl MockClock {
     pub fn new(initial_mono_ms: u64, initial_wall_ms: u64) -> Self {
         Self {
@@ -84,6 +87,7 @@ impl MockClock {
     }
 }
 
+#[cfg(test)]
 impl Clock for MockClock {
     fn now_mono_ms(&self) -> u64 {
         self.mono_ms.load(Ordering::SeqCst)

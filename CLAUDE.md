@@ -59,9 +59,9 @@ interface MiniGamePlugin {
 
 See `src/games/water-boil/` for the reference implementation. The engine file (`waterBoilEngine.ts`) is pure functions with no React; the component file imports from it.
 
-### Ticker
+### Ticker & Native Timekeeping
 
-`src/engine/ticker.ts` uses **`setInterval` at 250 ms**, not `requestAnimationFrame`. RAF pauses when the window loses focus; setInterval does not. Always use `GameTicker` from the shell — don't roll your own loop.
+Built-in game simulation runs in Rust (`src-tauri/src/sim/mod.rs` + `src-tauri/src/timekeeping.rs`) at 1 Hz using a dual-clock model (`Instant` + persisted wall clock), independent of WebView focus or throttling. `GameTicker` (`src/engine/ticker.ts`) is retained only as a fallback for non-Tauri/unit-test environments. See [ADR 0004](./docs/adr/0004-native-rust-timekeeping.md).
 
 ### Cross-window communication
 

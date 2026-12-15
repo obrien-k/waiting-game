@@ -10,8 +10,8 @@
 - **Frontend:** React 18, TypeScript, Vite 5, Tailwind CSS v4, Zustand 5 (`src/`)
 - **Backend:** Tauri v2, Rust 2021 (`src-tauri/`)
 - **Windows:** `main` (hub in `src/hub/`) and `game-<id>` (frameless always-on-top pop-outs in `src/game-window/`).
-- **State:** Rust (`src-tauri/src/state.rs`) is the single writer for gold/crystals/artifacts. `BroadcastChannel` syncs high-frequency UI ticks; Tauri events handle crediting/lifecycle.
-- **Timers:** Game loops must use `setInterval` (250 ms), never `requestAnimationFrame` (windows tick while unfocused).
+- **State:** Rust (`src-tauri/src/sim/mod.rs` and `src-tauri/src/state.rs`) is the authoritative timekeeper, simulator for built-in games, and single writer for `runtime_state.json` (gold/crystals/artifacts/game state). `BroadcastChannel` and Tauri events (`game-state-updated`, `hub-state-updated`) sync presentation to open windows.
+- **Timers:** Built-in game simulation runs in Rust (`SimRuntime` at 1 Hz using `Instant` + persisted `SystemTime`); do **not** rely on WebView `setInterval` or `requestAnimationFrame` for background progression, as OS power management throttles/suspends WebView timers.
 
 ## Commands
 - Dev: `npm run tauri dev`
