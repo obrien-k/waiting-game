@@ -1,11 +1,16 @@
 use tauri::http::{header::CONTENT_TYPE, Response};
-use tauri::Manager;
+use tauri::{Manager, RunEvent};
 mod grocery_line;
 mod plugin_protocol;
+mod sim;
 mod state;
 mod timekeeping;
-use state::{add_artifact, add_crystal, add_gold, get_hub_state, hydrate_hub_state, reset_hub_state, set_installed_games, spend_gold, unlock_game, AppState};
+use state::{add_artifact, add_crystal, add_gold, get_hub_state, hydrate_hub_state, reset_hub_state, set_installed_games, spend_gold, unlock_game};
 use grocery_line::calculate_grocery_line_offline;
+use sim::{
+    game_purchase_upgrade, game_reset, game_select_upgrade, get_game_state, get_monotonic_ms,
+    set_game_window_open, take_offline_summaries, SimRuntime,
+};
 
 #[tauri::command]
 fn get_open_game_windows(app: tauri::AppHandle) -> Vec<String> {
@@ -39,7 +44,11 @@ pub fn run() {
                     .unwrap(),
             }
         })
-        .manage(AppState::new())
+        .manage(SimRuntime::new())
+        .setup(|app| {
+            app.state::<SimRuntime>().start(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_open_game_windows,
             get_hub_state,
@@ -51,8 +60,20 @@ pub fn run() {
             reset_hub_state,
             set_installed_games,
             hydrate_hub_state,
-            calculate_grocery_line_offline
+            calculate_grocery_line_offline,
+            get_game_state,
+            game_reset,
+            game_select_upgrade,
+            game_purchase_upgrade,
+            set_game_window_open,
+            take_offline_summaries,
+            get_monotonic_ms
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<SimRuntime>().stop_and_flush();
+            }
+        });
 }
