@@ -127,3 +127,32 @@ export async function onWindowClosed(
   });
   return unlisten;
 }
+
+export interface GameStateUpdatedPayload {
+  gameId: string;
+  state: unknown;
+}
+
+export async function onGameStateUpdated(
+  cb: (payload: GameStateUpdatedPayload) => void
+): Promise<() => void> {
+  return listen<GameStateUpdatedPayload>("game-state-updated", (event) => {
+    cb(event.payload);
+  });
+}
+
+export interface OfflineSummaryPayload {
+  gameId: string;
+  goldEarned: number;
+  crystalsEarned: number;
+  artifacts: Record<string, number>;
+  elapsedMs: number;
+}
+
+export async function onOfflineSummary(
+  cb: (payload: OfflineSummaryPayload) => void
+): Promise<() => void> {
+  return listen<OfflineSummaryPayload>("offline-summary", (event) => {
+    cb(event.payload);
+  });
+}

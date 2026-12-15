@@ -1,7 +1,14 @@
 import { useState, useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import type { MiniGamePlugin, PluginComponentProps } from "@/engine/types";
 import { useHubStore } from "@/store/hubStore";
 import { saveGame, loadGame } from "@/engine/saveLoad";
+import { broadcastTick, onGameStateUpdated } from "@/engine/eventBus";
+import {
+  fetchNativeGameState,
+  isRustManagedGame,
+  setNativeGameWindowOpen,
+} from "@/engine/nativeSim";
 import { usePluginTicker } from "./usePluginTicker";
 import { canPurchaseUpgrade, purchaseUpgrade, getOwnedInstances, getUpgradeCost, getUpgradeLevel } from "@/engine/upgradeSystem";
 import { DevCheatPanel } from "@/components/DevCheatPanel";
@@ -20,11 +27,39 @@ export function InlineGameShell({ plugin }: Props) {
   const stateRef = useRef<unknown>(state);
   const goldBalance = useHubStore((s) => s.gold.balance);
   const goldBalanceRef = useRef(goldBalance);
+  const rustManaged = isRustManagedGame(plugin.id);
 
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { goldBalanceRef.current = goldBalance; }, [goldBalance]);
 
   useEffect(() => {
+    if (rustManaged) {
+      let unlisten: (() => void) | null = null;
+      let cancelled = false;
+      setNativeGameWindowOpen(plugin.id, true);
+      fetchNativeGameState(plugin.id).then((rustState) => {
+        if (cancelled) return;
+        setState(rustState);
+        stateRef.current = rustState;
+        setLoaded(true);
+      });
+      onGameStateUpdated(({ gameId, state: next }) => {
+        if (gameId === plugin.id) {
+          stateRef.current = next;
+          setState(next);
+          broadcastTick(plugin.id, next);
+        }
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+      return () => {
+        cancelled = true;
+        unlisten?.();
+        setNativeGameWindowOpen(plugin.id, false);
+      };
+    }
+
     loadGame<unknown>(plugin.id).then(async (saved) => {
       if (saved) {
         // hydrateState may be async (e.g. amusement-park computes offline
@@ -35,29 +70,42 @@ export function InlineGameShell({ plugin }: Props) {
       }
       setLoaded(true);
     });
-  }, [plugin]);
+  }, [plugin, rustManaged]);
 
-  usePluginTicker(plugin, loaded, stateRef, setState);
+  usePluginTicker(plugin, loaded, stateRef, setState, !rustManaged);
 
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || rustManaged) return;
     const interval = setInterval(() => saveGame(plugin.id, stateRef.current), 30_000);
     return () => clearInterval(interval);
-  }, [loaded, plugin.id]);
+  }, [loaded, plugin.id, rustManaged]);
 
-  // Save when the player switches away from big screen
+  // Save when the player switches away from big screen (fallback mode only)
   useEffect(() => {
+    if (rustManaged) return;
     return () => { saveGame(plugin.id, stateRef.current); };
-  }, [plugin.id]);
+  }, [plugin.id, rustManaged]);
 
-  function handleReset() {
+  async function handleReset() {
+    if (rustManaged) {
+      const next = await invoke("game_reset", { gameId: plugin.id });
+      stateRef.current = next;
+      setState(next);
+      return;
+    }
     const next = plugin.reset ? plugin.reset(stateRef.current) : plugin.getInitialState();
     stateRef.current = next;
     setState(next);
   }
 
   // Re-select an owned grouped upgrade — no cost, no ownership change.
-  function handleSelectUpgrade(upgradeId: string) {
+  async function handleSelectUpgrade(upgradeId: string) {
+    if (rustManaged) {
+      const next = await invoke("game_select_upgrade", { gameId: plugin.id, upgradeId });
+      stateRef.current = next;
+      setState(next);
+      return;
+    }
     const def = plugin.upgrades.find((u) => u.id === upgradeId);
     if (!def) return;
     const owned = (stateRef.current as StateWithUpgrades).ownedUpgradeIds ?? [];
@@ -74,8 +122,18 @@ export function InlineGameShell({ plugin }: Props) {
     const ownedIds = current.ownedUpgradeIds ?? [];
     const ownedInstances = getOwnedInstances(ownedIds);
     if (!canPurchaseUpgrade(plugin.upgrades, ownedInstances, upgradeId, goldBalanceRef.current)) return;
-    // spendGold is async and may reject — only apply the upgrade if it succeeds.
     const cost = getUpgradeCost(def, getUpgradeLevel(ownedInstances, upgradeId));
+    if (rustManaged) {
+      const next = await invoke("game_purchase_upgrade", {
+        gameId: plugin.id,
+        upgradeId,
+        cost,
+      });
+      stateRef.current = next;
+      setState(next);
+      return;
+    }
+    // spendGold is async and may reject — only apply the upgrade if it succeeds.
     const success = await useHubStore.getState().spendGold(cost);
     if (!success) return;
     // Apply onto the latest state — ticks may have advanced it during the spend.

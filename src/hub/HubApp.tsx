@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { useHubStore, startGoldListener } from "@/store/hubStore";
 import { useGameRegistry, UNLOCK_COSTS, type GameRegistryState } from "@/store/gameRegistry";
-import { onOfflineMessage, onWindowClosed } from "@/engine/eventBus";
+import { onOfflineMessage, onOfflineSummary, onWindowClosed, type OfflineSummaryPayload } from "@/engine/eventBus";
+import { formatOfflineSummary, isTauriRuntime } from "@/engine/nativeSim";
 import { listOpenGameIds } from "@/engine/windowManager";
 import { InlineGameShell } from "@/game-window/InlineGameShell";
 import { IframeGameShell } from "@/game-window/IframeGameShell";
@@ -51,11 +53,25 @@ export function HubApp() {
     // and let two shells race on the same save.
     listOpenGameIds().then((ids) => ids.forEach((id) => setWindowOpen(id, true)));
     let cleanupOffline: (() => void) | null = null;
+    let cleanupOfflineSummary: (() => void) | null = null;
     let cleanupClosed: (() => void) | null = null;
     onOfflineMessage((msg) => setOfflineMessage(msg)).then((fn) => { cleanupOffline = fn; });
+    onOfflineSummary((summary) => setOfflineMessage(formatOfflineSummary(summary))).then((fn) => {
+      cleanupOfflineSummary = fn;
+    });
+    if (isTauriRuntime()) {
+      invoke<OfflineSummaryPayload[]>("take_offline_summaries")
+        .then((summaries) => {
+          if (summaries.length > 0) {
+            setOfflineMessage(summaries.map(formatOfflineSummary).join(" · "));
+          }
+        })
+        .catch(() => {});
+    }
     onWindowClosed((gameId) => setWindowOpen(gameId, false)).then((fn) => { cleanupClosed = fn; });
     return () => {
       cleanupOffline?.();
+      cleanupOfflineSummary?.();
       cleanupClosed?.();
     };
   }, [hydrate, setOfflineMessage, setWindowOpen]);

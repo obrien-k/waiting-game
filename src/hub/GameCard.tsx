@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { useGameRegistry, UNLOCK_COSTS, type GameRegistryState } from "@/store/gameRegistry";
 import { useHubStore } from "@/store/hubStore";
 import { openGameWindow } from "@/engine/windowManager";
-import { onTickBroadcast } from "@/engine/eventBus";
+import { onGameStateUpdated, onTickBroadcast } from "@/engine/eventBus";
+import { fetchNativeGameState, isRustManagedGame } from "@/engine/nativeSim";
 import { formatGold } from "@/engine/currency";
 import { isExternalPlugin, type RegisteredPlugin } from "@/engine/pluginTrust";
 
@@ -20,10 +21,38 @@ export function GameCard({ gameId, onFocus }: Props) {
   const unlockGame = useHubStore((s) => s.unlockGame);
   const [liveState, setLiveState] = useState<unknown>(null);
 
+  const unlockCost = UNLOCK_COSTS[gameId] ?? 0;
+  const locked = unlockCost > 0 && !isUnlocked;
+
   useEffect(() => {
-    const unsub = onTickBroadcast(gameId, setLiveState);
-    return unsub;
-  }, [gameId]);
+    const unsubBroadcast = onTickBroadcast(gameId, setLiveState);
+    if (locked || !isRustManagedGame(gameId)) {
+      return unsubBroadcast;
+    }
+
+    let cancelled = false;
+    let unsubNative: (() => void) | null = null;
+    fetchNativeGameState(gameId)
+      .then((s) => {
+        if (!cancelled) setLiveState(s);
+      })
+      .catch(() => {});
+
+    onGameStateUpdated(({ gameId: updatedId, state }) => {
+      if (updatedId === gameId && !cancelled) {
+        setLiveState(state);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unsubNative = fn;
+    });
+
+    return () => {
+      cancelled = true;
+      unsubBroadcast();
+      unsubNative?.();
+    };
+  }, [gameId, locked]);
 
   if (!plugin) {
     return (
@@ -38,9 +67,6 @@ export function GameCard({ gameId, onFocus }: Props) {
     await openGameWindow(gameId, plugin.name);
     setWindowOpen(gameId, true);
   }
-
-  const unlockCost = UNLOCK_COSTS[gameId] ?? 0;
-  const locked = unlockCost > 0 && !isUnlocked;
 
   if (locked) {
     const affordable = goldBalance >= unlockCost;

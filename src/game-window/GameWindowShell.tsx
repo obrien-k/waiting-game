@@ -1,10 +1,16 @@
 import { useState, useEffect, useRef } from "react";
 import type { MouseEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { MiniGamePlugin, PluginComponentProps } from "@/engine/types";
 import { useHubStore, startHubStateSync } from "@/store/hubStore";
 import { saveGame, loadGame } from "@/engine/saveLoad";
-import { emitWindowClosed } from "@/engine/eventBus";
+import { broadcastTick, emitWindowClosed, onGameStateUpdated } from "@/engine/eventBus";
+import {
+  fetchNativeGameState,
+  isRustManagedGame,
+  setNativeGameWindowOpen,
+} from "@/engine/nativeSim";
 import { usePluginTicker } from "./usePluginTicker";
 import { canPurchaseUpgrade, purchaseUpgrade, getOwnedInstances, getUpgradeCost, getUpgradeLevel } from "@/engine/upgradeSystem";
 import { GameErrorBoundary } from "./GameErrorBoundary";
@@ -25,6 +31,7 @@ export function GameWindowShell({ plugin }: Props) {
   const stateRef = useRef<unknown>(state);
   const goldBalance = useHubStore((s) => s.gold.balance);
   const goldBalanceRef = useRef(goldBalance);
+  const rustManaged = isRustManagedGame(plugin.id);
 
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { goldBalanceRef.current = goldBalance; }, [goldBalance]);
@@ -37,8 +44,35 @@ export function GameWindowShell({ plugin }: Props) {
     useHubStore.getState().hydrate();
   }, []);
 
-  // Hydrate from save file on mount
+  // Hydrate from Rust SimRuntime (or legacy save file in non-Tauri/test mode)
   useEffect(() => {
+    if (rustManaged) {
+      let unlisten: (() => void) | null = null;
+      let cancelled = false;
+      setNativeGameWindowOpen(plugin.id, true);
+      fetchNativeGameState(plugin.id).then((rustState) => {
+        if (cancelled) return;
+        setState(rustState);
+        stateRef.current = rustState;
+        setLoaded(true);
+      });
+      onGameStateUpdated(({ gameId, state: next }) => {
+        if (gameId === plugin.id) {
+          stateRef.current = next;
+          setState(next);
+          broadcastTick(plugin.id, next);
+        }
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+      return () => {
+        cancelled = true;
+        unlisten?.();
+        setNativeGameWindowOpen(plugin.id, false);
+      };
+    }
+
     loadGame<unknown>(plugin.id).then(async (saved) => {
       if (saved) {
         const hydrated = await Promise.resolve(plugin.hydrateState(saved));
@@ -47,30 +81,34 @@ export function GameWindowShell({ plugin }: Props) {
       }
       setLoaded(true);
     });
-  }, [plugin]);
+  }, [plugin, rustManaged]);
 
-  // Start tick loop after hydration
-  usePluginTicker(plugin, loaded, stateRef, setState);
+  // Fallback JS tick loop only when not managed by Rust
+  usePluginTicker(plugin, loaded, stateRef, setState, !rustManaged);
 
-  // Auto-save every 30s
+  // Auto-save every 30s (fallback mode only; Rust persists atomically)
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || rustManaged) return;
     const interval = setInterval(() => {
       saveGame(plugin.id, stateRef.current);
     }, 30_000);
     return () => clearInterval(interval);
-  }, [loaded, plugin.id]);
+  }, [loaded, plugin.id, rustManaged]);
 
   // Save on OS-level close (Cmd+W, force quit, etc.)
   useEffect(() => {
     const win = getCurrentWindow();
     const unlistenPromise = win.listen("tauri://close-requested", async () => {
-      await saveGame(plugin.id, stateRef.current);
+      if (rustManaged) {
+        await setNativeGameWindowOpen(plugin.id, false);
+      } else {
+        await saveGame(plugin.id, stateRef.current);
+      }
       await emitWindowClosed(plugin.id);
       await win.destroy();
     });
     return () => { unlistenPromise.then((u) => u()); };
-  }, [plugin.id]);
+  }, [plugin.id, rustManaged]);
 
   async function handleTitleDragStart(e: MouseEvent) {
     if (e.button !== 0) return;
@@ -85,12 +123,22 @@ export function GameWindowShell({ plugin }: Props) {
   }
 
   async function handleClose() {
-    await saveGame(plugin.id, stateRef.current);
+    if (rustManaged) {
+      await setNativeGameWindowOpen(plugin.id, false);
+    } else {
+      await saveGame(plugin.id, stateRef.current);
+    }
     await emitWindowClosed(plugin.id);
     await getCurrentWindow().destroy();
   }
 
-  function handleReset() {
+  async function handleReset() {
+    if (rustManaged) {
+      const next = await invoke("game_reset", { gameId: plugin.id });
+      stateRef.current = next;
+      setState(next);
+      return;
+    }
     const next = plugin.reset
       ? plugin.reset(stateRef.current)
       : plugin.getInitialState();
@@ -101,7 +149,13 @@ export function GameWindowShell({ plugin }: Props) {
   // Switch the active selection within a grouped upgrade. Unlike a purchase,
   // this costs no gold and doesn't change ownership — it only re-applies the
   // owned upgrade's effect (e.g. swap variant or condition).
-  function handleSelectUpgrade(upgradeId: string) {
+  async function handleSelectUpgrade(upgradeId: string) {
+    if (rustManaged) {
+      const next = await invoke("game_select_upgrade", { gameId: plugin.id, upgradeId });
+      stateRef.current = next;
+      setState(next);
+      return;
+    }
     const def = plugin.upgrades.find((u) => u.id === upgradeId);
     if (!def) return;
     const owned = (stateRef.current as StateWithUpgrades).ownedUpgradeIds ?? [];
@@ -130,14 +184,21 @@ export function GameWindowShell({ plugin }: Props) {
       return;
     }
 
-    // spendGold is async (round-trips to the Rust ledger) and can reject if the
-    // balance moved since the affordability check — don't apply the upgrade unless
-    // the spend actually succeeds.
     const cost = getUpgradeCost(def, getUpgradeLevel(ownedInstances, upgradeId));
+    if (rustManaged) {
+      const next = await invoke("game_purchase_upgrade", {
+        gameId: plugin.id,
+        upgradeId,
+        cost,
+      });
+      stateRef.current = next;
+      setState(next);
+      return;
+    }
+
     const success = await useHubStore.getState().spendGold(cost);
     if (!success) return;
 
-    // Apply onto the latest state — ticks may have advanced it during the spend.
     const latest = stateRef.current as StateWithUpgrades;
     const newOwnedIds = purchaseUpgrade(latest.ownedUpgradeIds ?? ownedIds, upgradeId);
     const withNewUpgrade = {
