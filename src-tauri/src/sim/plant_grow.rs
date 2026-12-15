@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const CHUNK_MS: u64 = 60_000;
 
 struct PlantVariantDef {
     id: &'static str,
@@ -111,71 +110,58 @@ impl PlantGrowState {
         }
     }
 
-    pub fn tick(&mut self, delta_ms: u64, now_wall_ms: u64) -> PlantStepResult {
-        if self.is_complete || delta_ms == 0 {
+    /// Advances growth by `delta_ms`, automatically planting the next cycle on
+    /// completion and preserving excess elapsed time across cycle boundaries.
+    pub fn advance(&mut self, delta_ms: u64, now_wall_ms: u64) -> PlantStepResult {
+        if delta_ms == 0 {
             return PlantStepResult::default();
         }
-        let rate = self.rate_per_second();
-        let new_progress = (self.progress + rate * (delta_ms as f64 / 1000.0)).min(1.0);
-
-        if new_progress >= 1.0 {
-            let v = self.variant();
-            let crystals = if v.is_hard_mode { 1 } else { 0 };
-            self.progress = 1.0;
-            self.is_complete = true;
-            self.total_completions += 1;
-            if v.is_hard_mode {
-                self.hard_mode_completions += 1;
-            }
-            self.lifetime_gold += v.gold_per_completion;
-            self.last_save_at = now_wall_ms;
-
-            let mut artifacts = HashMap::new();
-            artifacts.insert(format!("plant-grow:{}", v.id), 1);
-
-            PlantStepResult {
-                gold_earned: v.gold_per_completion,
-                crystals_earned: crystals,
-                artifacts,
-                completed: true,
-            }
-        } else {
-            self.progress = new_progress;
-            PlantStepResult::default()
+        if self.is_complete {
+            self.progress = 0.0;
+            self.is_complete = false;
         }
+
+        let rate = self.rate_per_second();
+        if rate <= 0.0 {
+            return PlantStepResult::default();
+        }
+
+        let v = self.variant();
+        let crystals_per_completion = if v.is_hard_mode { 1 } else { 0 };
+        let mut remaining_s = delta_ms as f64 / 1000.0;
+        let mut out = PlantStepResult::default();
+
+        while remaining_s > 0.0 {
+            let time_to_complete_s = (1.0 - self.progress).max(0.0) / rate;
+            if remaining_s + 1e-12 >= time_to_complete_s {
+                self.total_completions += 1;
+                if v.is_hard_mode {
+                    self.hard_mode_completions += 1;
+                }
+                self.lifetime_gold += v.gold_per_completion;
+                out.gold_earned += v.gold_per_completion;
+                out.crystals_earned += crystals_per_completion;
+                *out.artifacts
+                    .entry(format!("plant-grow:{}", v.id))
+                    .or_insert(0) += 1;
+                out.completed = true;
+                self.progress = 0.0;
+                self.is_complete = false;
+                remaining_s = (remaining_s - time_to_complete_s).max(0.0);
+            } else {
+                self.progress += rate * remaining_s;
+                remaining_s = 0.0;
+            }
+        }
+
+        self.last_save_at = now_wall_ms;
+        out
     }
 
     pub fn reset(&mut self, now_wall_ms: u64) {
         self.progress = 0.0;
         self.is_complete = false;
         self.last_save_at = now_wall_ms;
-    }
-
-    pub fn simulate_auto_reset(&mut self, elapsed_ms: u64, now_wall_ms: u64) -> PlantStepResult {
-        if elapsed_ms == 0 {
-            return PlantStepResult::default();
-        }
-        let mut remaining = elapsed_ms;
-        let mut out = PlantStepResult::default();
-
-        while remaining > 0 {
-            let delta = remaining.min(CHUNK_MS);
-            let res = self.tick(delta, now_wall_ms);
-            out.gold_earned += res.gold_earned;
-            out.crystals_earned += res.crystals_earned;
-            for (k, v) in res.artifacts {
-                *out.artifacts.entry(k).or_insert(0) += v;
-            }
-            if res.completed {
-                out.completed = true;
-            }
-            if self.is_complete {
-                self.reset(now_wall_ms);
-            }
-            remaining -= delta;
-        }
-        self.last_save_at = now_wall_ms;
-        out
     }
 
     pub fn apply_upgrade(&mut self, upgrade_id: &str) -> bool {
@@ -236,9 +222,9 @@ mod tests {
         let now = 1_700_000_000_000u64;
 
         for i in 1..=60 {
-            s.tick(1_000, now + i * 1_000);
+            s.advance(1_000, now + i * 1_000);
         }
-        s.simulate_auto_reset(30_000, now + 90_000);
+        s.advance(30_000, now + 90_000);
 
         assert!((s.progress - 90.0 / 900.0).abs() < 1e-12);
     }
@@ -246,9 +232,32 @@ mod tests {
     #[test]
     fn plant_grow_mints_namespaced_artifact_on_completion() {
         let mut s = PlantGrowState::default();
-        let res = s.tick(90_000, 1000);
+        let res = s.advance(90_000, 1000);
         assert!(res.completed);
         assert_eq!(res.gold_earned, 6.0);
         assert_eq!(res.artifacts.get("plant-grow:ryegrass"), Some(&1));
+        assert_eq!(s.total_completions, 1);
+        assert!(!s.is_complete);
+    }
+
+    #[test]
+    fn plant_grow_preserves_excess_time_across_consecutive_completions() {
+        // Ryegrass = 90s base -> 200s = 2 completions + 20s into 3rd (20/90 progress)
+        let mut s_step = PlantGrowState::default();
+        let mut step_gold = 0.0;
+        for i in 1..=200 {
+            step_gold += s_step.advance(1_000, i * 1_000).gold_earned;
+        }
+
+        let mut s_jump = PlantGrowState::default();
+        let jump_res = s_jump.advance(200_000, 200_000);
+
+        assert_eq!(s_step.total_completions, 2);
+        assert_eq!(s_jump.total_completions, 2);
+        assert_eq!(step_gold, 12.0);
+        assert_eq!(jump_res.gold_earned, 12.0);
+        assert_eq!(jump_res.artifacts.get("plant-grow:ryegrass"), Some(&2));
+        assert!((s_step.progress - 20.0 / 90.0).abs() < 1e-9);
+        assert!((s_jump.progress - 20.0 / 90.0).abs() < 1e-9);
     }
 }

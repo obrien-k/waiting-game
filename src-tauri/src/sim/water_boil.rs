@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 const SPECIFIC_HEAT: f64 = 4182.0; // J/(kg·°C)
 const BOIL_TEMP: f64 = 100.0;
 const START_TEMP: f64 = 20.0;
-const CHUNK_MS: u64 = 60_000;
 
 pub fn gold_per_boil(volume_liters: f64) -> f64 {
     volume_liters * volume_liters * 20.0
@@ -63,29 +62,51 @@ pub struct SimStepResult {
 }
 
 impl WaterBoilState {
-    pub fn tick(&mut self, delta_ms: u64, now_wall_ms: u64) -> SimStepResult {
-        if self.is_boiling || delta_ms == 0 {
+    /// Advances the kettle by `delta_ms`, automatically starting the next boil
+    /// on completion and preserving any excess elapsed time across cycle boundaries.
+    pub fn advance(&mut self, delta_ms: u64, now_wall_ms: u64) -> SimStepResult {
+        if delta_ms == 0 {
             return SimStepResult::default();
         }
-        let delta_seconds = delta_ms as f64 / 1000.0;
-        let mass_kg = self.pot_volume_liters.max(0.1);
-        let delta_temp = (self.heater_watts * delta_seconds) / (mass_kg * SPECIFIC_HEAT);
-        let new_temp = (self.current_temp + delta_temp).min(BOIL_TEMP);
+        if self.is_boiling {
+            self.current_temp = START_TEMP;
+            self.is_boiling = false;
+        }
 
-        if new_temp >= BOIL_TEMP {
-            let gold = gold_per_boil(self.pot_volume_liters);
-            self.current_temp = BOIL_TEMP;
-            self.is_boiling = true;
-            self.total_boils += 1;
-            self.last_save_at = now_wall_ms;
-            SimStepResult {
-                gold_earned: gold,
-                crystals_earned: 0,
-                completed: true,
+        let mass_kg = self.pot_volume_liters.max(0.1);
+        let rate_c_per_s = self.heater_watts / (mass_kg * SPECIFIC_HEAT);
+        if rate_c_per_s <= 0.0 {
+            return SimStepResult::default();
+        }
+
+        let mut remaining_s = delta_ms as f64 / 1000.0;
+        let mut total_gold = 0.0;
+        let mut any_completed = false;
+        let boil_gold = gold_per_boil(self.pot_volume_liters);
+
+        while remaining_s > 0.0 {
+            let temp_needed = (BOIL_TEMP - self.current_temp).max(0.0);
+            let time_to_boil_s = temp_needed / rate_c_per_s;
+
+            if remaining_s + 1e-12 >= time_to_boil_s {
+                self.total_boils += 1;
+                total_gold += boil_gold;
+                any_completed = true;
+                self.current_temp = START_TEMP;
+                self.is_boiling = false;
+                self.last_save_at = now_wall_ms;
+                remaining_s = (remaining_s - time_to_boil_s).max(0.0);
+            } else {
+                self.current_temp += rate_c_per_s * remaining_s;
+                remaining_s = 0.0;
             }
-        } else {
-            self.current_temp = new_temp;
-            SimStepResult::default()
+        }
+
+        self.last_save_at = now_wall_ms;
+        SimStepResult {
+            gold_earned: total_gold,
+            crystals_earned: 0,
+            completed: any_completed,
         }
     }
 
@@ -93,37 +114,6 @@ impl WaterBoilState {
         self.current_temp = START_TEMP;
         self.is_boiling = false;
         self.last_save_at = now_wall_ms;
-    }
-
-    /// Simulates an offline or sleep/background window with auto-reset between boils,
-    /// matching `calculateOfflineProgress` in `waterBoilEngine.ts`.
-    pub fn simulate_auto_reset(&mut self, elapsed_ms: u64, now_wall_ms: u64) -> SimStepResult {
-        if elapsed_ms == 0 {
-            return SimStepResult::default();
-        }
-        let mut remaining = elapsed_ms;
-        let mut total_gold = 0.0;
-        let mut any_completed = false;
-
-        while remaining > 0 {
-            let delta = remaining.min(CHUNK_MS);
-            let res = self.tick(delta, now_wall_ms);
-            total_gold += res.gold_earned;
-            if res.completed {
-                any_completed = true;
-            }
-            if self.is_boiling {
-                self.reset(now_wall_ms);
-            }
-            remaining -= delta;
-        }
-        self.last_save_at = now_wall_ms;
-
-        SimStepResult {
-            gold_earned: total_gold,
-            crystals_earned: 0,
-            completed: any_completed,
-        }
     }
 
     pub fn apply_upgrade(&mut self, upgrade_id: &str) -> bool {
@@ -180,14 +170,12 @@ mod tests {
         let mut state = WaterBoilState::default();
         let now = 1_700_000_000_000u64;
 
-        // 60s active ticks (1s each)
         for i in 1..=60 {
-            let res = state.tick(1_000, now + i * 1_000);
+            let res = state.advance(1_000, now + i * 1_000);
             assert_eq!(res.gold_earned, 0.0);
         }
 
-        // 30s sleep reconciliation
-        let sleep_res = state.simulate_auto_reset(30_000, now + 90_000);
+        let sleep_res = state.advance(30_000, now + 90_000);
         assert_eq!(sleep_res.gold_earned, 0.0);
 
         let expected_temp = 20.0 + (50.0 * 90.0) / (0.5 * 4182.0);
@@ -196,34 +184,48 @@ mod tests {
     }
 
     #[test]
-    fn water_boil_8h_offline_auto_resets_and_awards_exact_gold() {
-        let mut state = WaterBoilState::default();
-        // 8 hours = 28,800s. Starter pot (0.5L, 50W) boils in (80 * 0.5 * 4182) / 50 = 3345.6s.
-        // Note: 60s chunks mean each boil completes at 3360s and resets, so floor(28800/3360) = 8 boils.
-        let eight_hours_ms = 8 * 60 * 60 * 1000;
-        let res = state.simulate_auto_reset(eight_hours_ms, 1_700_000_000_000);
-        assert_eq!(state.total_boils, 8);
-        assert_eq!(res.gold_earned, 8.0 * 5.0);
-    }
-
-    #[test]
-    fn water_boil_active_tick_stops_at_boil_until_reset() {
-        let mut state = WaterBoilState {
+    fn water_boil_preserves_excess_time_across_consecutive_completions() {
+        // 0.5L, 50,000W -> boil time = (80 * 0.5 * 4182) / 50000 = 3.3456s.
+        let mut step_by_step = WaterBoilState {
             heater_watts: 50_000.0,
             ..Default::default()
         };
-        let res1 = state.tick(5_000, 1000);
-        assert!(state.is_boiling);
-        assert_eq!(res1.gold_earned, 5.0);
-        assert_eq!(state.total_boils, 1);
+        let mut step_gold = 0.0;
+        for i in 1..=10 {
+            let res = step_by_step.advance(1_000, i * 1_000);
+            step_gold += res.gold_earned;
+        }
 
-        // Further active ticks do not earn gold until reset
-        let res2 = state.tick(5_000, 6000);
-        assert_eq!(res2.gold_earned, 0.0);
-        assert_eq!(state.total_boils, 1);
+        let mut single_jump = WaterBoilState {
+            heater_watts: 50_000.0,
+            ..Default::default()
+        };
+        let jump_res = single_jump.advance(10_000, 10_000);
 
-        state.reset(7000);
-        assert!(!state.is_boiling);
-        assert_eq!(state.current_temp, 20.0);
+        // 10s / 3.3456s = 2 boils (at 3.3456s and 6.6912s), with 3.3088s into boil #3.
+        assert_eq!(step_by_step.total_boils, 2);
+        assert_eq!(single_jump.total_boils, 2);
+        assert_eq!(step_gold, 10.0);
+        assert_eq!(jump_res.gold_earned, 10.0);
+        assert!((step_by_step.current_temp - single_jump.current_temp).abs() < 1e-9);
+        assert!(!step_by_step.is_boiling);
+    }
+
+    #[test]
+    fn water_boil_8h_offline_matches_1s_ticks_over_8h() {
+        let eight_hours_ms = 8 * 60 * 60 * 1000u64;
+
+        let mut offline = WaterBoilState::default();
+        let off_res = offline.advance(eight_hours_ms, eight_hours_ms);
+
+        let mut active = WaterBoilState::default();
+        let mut active_gold = 0.0;
+        for s in 1..=(8 * 3600) {
+            active_gold += active.advance(1_000, s * 1_000).gold_earned;
+        }
+
+        assert_eq!(offline.total_boils, active.total_boils);
+        assert_eq!(off_res.gold_earned, active_gold);
+        assert!((offline.current_temp - active.current_temp).abs() < 1e-6);
     }
 }

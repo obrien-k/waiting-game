@@ -7,7 +7,6 @@ const AMBIENT_C: f64 = 20.0;
 const SOLVENT_DENSITY: f64 = 1000.0;
 const H0: f64 = 0.0015;
 const K_CONV: f64 = 0.004795;
-const CHUNK_MS: u64 = 60_000;
 
 struct PaintVariantDef {
     id: &'static str,
@@ -150,32 +149,54 @@ impl PaintDryState {
         flux / mass_per_area
     }
 
-    pub fn tick(&mut self, delta_ms: u64, now_wall_ms: u64) -> SimStepResult {
-        if self.is_complete || delta_ms == 0 {
+    /// Advances drying by `delta_ms`, automatically starting the next coat on
+    /// completion and preserving excess elapsed time across cycle boundaries.
+    pub fn advance(&mut self, delta_ms: u64, now_wall_ms: u64) -> SimStepResult {
+        if delta_ms == 0 {
             return SimStepResult::default();
         }
-        let rate = self.rate_per_second();
-        let new_progress = (self.progress + rate * (delta_ms as f64 / 1000.0)).min(1.0);
+        if self.is_complete {
+            self.progress = 0.0;
+            self.is_complete = false;
+        }
 
-        if new_progress >= 1.0 {
-            let v = self.variant();
-            let crystals = if v.is_hard_mode { 1 } else { 0 };
-            self.progress = 1.0;
-            self.is_complete = true;
-            self.total_completions += 1;
-            if v.is_hard_mode {
-                self.hard_mode_completions += 1;
+        let rate = self.rate_per_second();
+        if rate <= 0.0 {
+            return SimStepResult::default();
+        }
+
+        let v = self.variant();
+        let crystals_per_completion = if v.is_hard_mode { 1 } else { 0 };
+        let mut remaining_s = delta_ms as f64 / 1000.0;
+        let mut total_gold = 0.0;
+        let mut total_crystals = 0;
+        let mut any_completed = false;
+
+        while remaining_s > 0.0 {
+            let time_to_complete_s = (1.0 - self.progress).max(0.0) / rate;
+            if remaining_s + 1e-12 >= time_to_complete_s {
+                self.total_completions += 1;
+                if v.is_hard_mode {
+                    self.hard_mode_completions += 1;
+                }
+                self.lifetime_gold += v.gold_per_completion;
+                total_gold += v.gold_per_completion;
+                total_crystals += crystals_per_completion;
+                any_completed = true;
+                self.progress = 0.0;
+                self.is_complete = false;
+                remaining_s = (remaining_s - time_to_complete_s).max(0.0);
+            } else {
+                self.progress += rate * remaining_s;
+                remaining_s = 0.0;
             }
-            self.lifetime_gold += v.gold_per_completion;
-            self.last_save_at = now_wall_ms;
-            SimStepResult {
-                gold_earned: v.gold_per_completion,
-                crystals_earned: crystals,
-                completed: true,
-            }
-        } else {
-            self.progress = new_progress;
-            SimStepResult::default()
+        }
+
+        self.last_save_at = now_wall_ms;
+        SimStepResult {
+            gold_earned: total_gold,
+            crystals_earned: total_crystals,
+            completed: any_completed,
         }
     }
 
@@ -183,37 +204,6 @@ impl PaintDryState {
         self.progress = 0.0;
         self.is_complete = false;
         self.last_save_at = now_wall_ms;
-    }
-
-    pub fn simulate_auto_reset(&mut self, elapsed_ms: u64, now_wall_ms: u64) -> SimStepResult {
-        if elapsed_ms == 0 {
-            return SimStepResult::default();
-        }
-        let mut remaining = elapsed_ms;
-        let mut total_gold = 0.0;
-        let mut total_crystals = 0;
-        let mut any_completed = false;
-
-        while remaining > 0 {
-            let delta = remaining.min(CHUNK_MS);
-            let res = self.tick(delta, now_wall_ms);
-            total_gold += res.gold_earned;
-            total_crystals += res.crystals_earned;
-            if res.completed {
-                any_completed = true;
-            }
-            if self.is_complete {
-                self.reset(now_wall_ms);
-            }
-            remaining -= delta;
-        }
-        self.last_save_at = now_wall_ms;
-
-        SimStepResult {
-            gold_earned: total_gold,
-            crystals_earned: total_crystals,
-            completed: any_completed,
-        }
     }
 
     pub fn apply_upgrade(&mut self, upgrade_id: &str) -> bool {
@@ -280,12 +270,12 @@ mod tests {
         let mut s1 = PaintDryState::default();
         let now = 1_700_000_000_000u64;
         for i in 1..=60 {
-            s1.tick(1_000, now + i * 1_000);
+            s1.advance(1_000, now + i * 1_000);
         }
-        s1.simulate_auto_reset(30_000, now + 90_000);
+        s1.advance(30_000, now + 90_000);
 
         let mut s2 = PaintDryState::default();
-        s2.tick(90_000, now + 90_000);
+        s2.advance(90_000, now + 90_000);
         assert!((s1.progress - s2.progress).abs() < 1e-12);
     }
 
@@ -296,9 +286,38 @@ mod tests {
         s.apply_upgrade("what-enamel");
         assert!((s.rate_per_second() - 1.0 / 432_000.0).abs() < 1e-12);
 
-        let res = s.tick(432_000 * 1_000, 1000);
+        let res = s.advance(432_000 * 1_000, 1000);
         assert!(res.completed);
         assert_eq!(res.crystals_earned, 1);
         assert_eq!(res.gold_earned, 500.0);
+        assert_eq!(s.total_completions, 1);
+        assert!(!s.is_complete);
+    }
+
+    #[test]
+    fn paint_dry_preserves_excess_time_across_consecutive_completions() {
+        let mut s_step = PaintDryState {
+            air_velocity: 1000.0,
+            rel_humidity: 0.0,
+            film_temp_c: 95.0,
+            ..Default::default()
+        };
+        let mut step_gold = 0.0;
+        for i in 1..=10 {
+            step_gold += s_step.advance(1_000, i * 1_000).gold_earned;
+        }
+
+        let mut s_jump = PaintDryState {
+            air_velocity: 1000.0,
+            rel_humidity: 0.0,
+            film_temp_c: 95.0,
+            ..Default::default()
+        };
+        let jump_res = s_jump.advance(10_000, 10_000);
+
+        assert!(s_step.total_completions > 1);
+        assert_eq!(s_step.total_completions, s_jump.total_completions);
+        assert_eq!(step_gold, jump_res.gold_earned);
+        assert!((s_step.progress - s_jump.progress).abs() < 1e-9);
     }
 }

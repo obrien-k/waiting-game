@@ -162,7 +162,7 @@ impl RuntimeInner {
                 .data
                 .games
                 .water_boil
-                .simulate_auto_reset(elapsed_ms, now_wall);
+                .advance(elapsed_ms, now_wall);
             if res.gold_earned > 0.0 || res.crystals_earned > 0 {
                 self.credit_rewards(res.gold_earned, res.crystals_earned);
                 summaries.push(OfflineSummary {
@@ -180,7 +180,7 @@ impl RuntimeInner {
                 .data
                 .games
                 .paint_dry
-                .simulate_auto_reset(elapsed_ms, now_wall);
+                .advance(elapsed_ms, now_wall);
             if res.gold_earned > 0.0 || res.crystals_earned > 0 {
                 self.credit_rewards(res.gold_earned, res.crystals_earned);
                 summaries.push(OfflineSummary {
@@ -198,7 +198,7 @@ impl RuntimeInner {
                 .data
                 .games
                 .plant_grow
-                .simulate_auto_reset(elapsed_ms, now_wall);
+                .advance(elapsed_ms, now_wall);
             if res.gold_earned > 0.0 || res.crystals_earned > 0 || !res.artifacts.is_empty() {
                 self.credit_rewards(res.gold_earned, res.crystals_earned);
                 self.credit_artifacts(&res.artifacts, now_wall);
@@ -233,7 +233,7 @@ impl RuntimeInner {
         #[cfg(debug_assertions)]
         if let Some(dev_wb) = self.data.games.dev_instant.as_mut() {
             dev_wb.heater_watts = 50_000.0;
-            let res = dev_wb.simulate_auto_reset(elapsed_ms, now_wall);
+            let res = dev_wb.advance(elapsed_ms, now_wall);
             if res.gold_earned > 0.0 {
                 self.credit_rewards(res.gold_earned, res.crystals_earned);
             }
@@ -262,23 +262,10 @@ impl RuntimeInner {
         let mut hub_changed = false;
         let mut sleep_summaries = Vec::new();
 
-        // water-boil
+        // Water boil automatically resets and preserves elapsed time across cycles,
+        // whether its presentation window is open or not.
         if self.is_game_unlocked("water-boil") {
-            let auto_reset = is_sleep || !self.open_game_windows.contains("water-boil");
-            let res = if auto_reset && (is_sleep || self.data.games.water_boil.is_boiling) {
-                self.data
-                    .games
-                    .water_boil
-                    .simulate_auto_reset(step.delta_ms, now_wall)
-            } else {
-                let r = self.data.games.water_boil.tick(step.delta_ms, now_wall);
-                if !self.open_game_windows.contains("water-boil")
-                    && self.data.games.water_boil.is_boiling
-                {
-                    self.data.games.water_boil.reset(now_wall);
-                }
-                r
-            };
+            let res = self.data.games.water_boil.advance(step.delta_ms, now_wall);
 
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
@@ -297,19 +284,7 @@ impl RuntimeInner {
 
         // paint-dry
         if self.is_game_unlocked("paint-dry") {
-            let open = self.open_game_windows.contains("paint-dry");
-            let res = if (is_sleep || !open) && (is_sleep || self.data.games.paint_dry.is_complete) {
-                self.data
-                    .games
-                    .paint_dry
-                    .simulate_auto_reset(step.delta_ms, now_wall)
-            } else {
-                let r = self.data.games.paint_dry.tick(step.delta_ms, now_wall);
-                if !open && self.data.games.paint_dry.is_complete {
-                    self.data.games.paint_dry.reset(now_wall);
-                }
-                r
-            };
+            let res = self.data.games.paint_dry.advance(step.delta_ms, now_wall);
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
             }
@@ -327,19 +302,7 @@ impl RuntimeInner {
 
         // plant-grow
         if self.is_game_unlocked("plant-grow") {
-            let open = self.open_game_windows.contains("plant-grow");
-            let res = if (is_sleep || !open) && (is_sleep || self.data.games.plant_grow.is_complete) {
-                self.data
-                    .games
-                    .plant_grow
-                    .simulate_auto_reset(step.delta_ms, now_wall)
-            } else {
-                let r = self.data.games.plant_grow.tick(step.delta_ms, now_wall);
-                if !open && self.data.games.plant_grow.is_complete {
-                    self.data.games.plant_grow.reset(now_wall);
-                }
-                r
-            };
+            let res = self.data.games.plant_grow.advance(step.delta_ms, now_wall);
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
             }
@@ -387,16 +350,7 @@ impl RuntimeInner {
         #[cfg(debug_assertions)]
         if let Some(dev_wb) = self.data.games.dev_instant.as_mut() {
             dev_wb.heater_watts = 50_000.0;
-            let auto_reset = is_sleep || !self.open_game_windows.contains("dev-instant");
-            let res = if auto_reset && (is_sleep || dev_wb.is_boiling) {
-                dev_wb.simulate_auto_reset(step.delta_ms, now_wall)
-            } else {
-                let r = dev_wb.tick(step.delta_ms, now_wall);
-                if !self.open_game_windows.contains("dev-instant") && dev_wb.is_boiling {
-                    dev_wb.reset(now_wall);
-                }
-                r
-            };
+            let res = dev_wb.advance(step.delta_ms, now_wall);
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
             }
@@ -936,28 +890,36 @@ mod tests {
     }
 
     #[test]
-    fn background_auto_resets_while_open_window_waits_for_reset() {
+    fn continuous_simulation_auto_resets_regardless_of_window_visibility() {
         let clock = MockClock::new(0, 1_700_000_000_000);
         let mut rt = RuntimeInner::new(&clock, None);
         rt.data.games.water_boil.heater_watts = 50_000.0;
         rt.open_game_windows.insert("water-boil".to_string());
 
-        // Open window: boils in 4s, stops at is_boiling = true
+        // The window is open, but Rust simulation keeps cycling automatically.
         for _ in 0..10 {
             clock.advance_both(1_000);
             rt.step_all(&clock);
         }
-        assert!(rt.data.games.water_boil.is_boiling);
-        assert_eq!(rt.data.games.water_boil.total_boils, 1);
-        assert_eq!(rt.data.hub.gold.balance, 5.0);
+        assert_eq!(rt.data.games.water_boil.total_boils, 2);
+        assert_eq!(rt.data.hub.gold.balance, 10.0);
 
-        // Close window: background ticks reset & continue boiling
+        // Closing the window does not stop continuous Rust simulation.
         rt.open_game_windows.remove("water-boil");
         for _ in 0..10 {
             clock.advance_both(1_000);
             rt.step_all(&clock);
         }
-        assert!(rt.data.games.water_boil.total_boils >= 3);
-        assert!(rt.data.hub.gold.balance >= 15.0);
+        let closed_boils = rt.data.games.water_boil.total_boils;
+        let closed_gold = rt.data.hub.gold.balance;
+
+        // Reopening the window does not alter authoritative timekeeping.
+        rt.open_game_windows.insert("water-boil".to_string());
+        for _ in 0..10 {
+            clock.advance_both(1_000);
+            rt.step_all(&clock);
+        }
+        assert!(rt.data.games.water_boil.total_boils > closed_boils);
+        assert!(rt.data.hub.gold.balance > closed_gold);
     }
 }
