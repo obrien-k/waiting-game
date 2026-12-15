@@ -3,6 +3,7 @@ use tauri::Manager;
 mod grocery_line;
 mod plugin_protocol;
 mod state;
+mod timekeeping;
 use state::{add_artifact, add_crystal, add_gold, get_hub_state, hydrate_hub_state, reset_hub_state, set_installed_games, spend_gold, unlock_game, AppState};
 use grocery_line::calculate_grocery_line_offline;
 
