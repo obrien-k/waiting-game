@@ -72,6 +72,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            // Tauri exits when the final window is destroyed or the user
+            // quits. Closing one of several windows keeps simulation alive.
             if let RunEvent::Exit = event {
                 app.state::<SimRuntime>().stop_and_flush();
             }

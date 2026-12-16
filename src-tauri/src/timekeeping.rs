@@ -156,8 +156,12 @@ impl Timekeeper {
             };
         }
 
-        // Case 2: Large monotonic gap (Windows QPC advancing during sleep, or thread stall).
-        if mono_delta > SLEEP_THRESHOLD_MS {
+        // macOS App Nap can coalesce the one-second wakeups for many seconds
+        // while both clocks keep running. Sleep pauses Instant (case 1).
+        // Keep awake checkout progress fractional across these delayed ticks.
+        let delayed_awake = cfg!(target_os = "macos") && mono_delta < OFFLINE_SIM_CAP_MS;
+        // Preserve the conservative cap for long gaps and Windows QPC sleep.
+        if mono_delta > SLEEP_THRESHOLD_MS && !delayed_awake {
             let gap = if wall_delta > 0 {
                 mono_delta.min(wall_delta)
             } else {

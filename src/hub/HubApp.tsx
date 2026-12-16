@@ -20,14 +20,13 @@ export function HubApp() {
   const setOfflineMessage = useHubStore((s) => s.setOfflineMessage);
   const setWindowOpen = useHubStore((s) => s.setWindowOpen);
   const resetAllProgress = useHubStore((s) => s.resetAllProgress);
-  const installedGameIds = useHubStore((s) => s.installedGameIds);
-  const unlockedGameIds = useHubStore((s) => s.unlockedGameIds);
   const unlockGame = useHubStore((s) => s.unlockGame);
 
   // Only games that are actually locked: unlockGame discards any pre-unlock
   // save (the clock starts at unlock), so calling it on an already-playable
   // game would wipe real progress.
   async function handleUnlockAll() {
+    const { installedGameIds, unlockedGameIds } = useHubStore.getState();
     for (const id of installedGameIds) {
       const cost = UNLOCK_COSTS[id] ?? 0;
       if (cost > 0 && !unlockedGameIds.has(id)) await unlockGame(id, 0);
@@ -52,13 +51,11 @@ export function HubApp() {
     // it resets to empty, which would re-enable focus for a still-open pop-out
     // and let two shells race on the same save.
     listOpenGameIds().then((ids) => ids.forEach((id) => setWindowOpen(id, true)));
-    let cleanupOffline: (() => void) | null = null;
-    let cleanupOfflineSummary: (() => void) | null = null;
-    let cleanupClosed: (() => void) | null = null;
-    onOfflineMessage((msg) => setOfflineMessage(msg)).then((fn) => { cleanupOffline = fn; });
-    onOfflineSummary((summary) => setOfflineMessage(formatOfflineSummary(summary))).then((fn) => {
-      cleanupOfflineSummary = fn;
-    });
+    const subscriptions = [
+      onOfflineMessage(setOfflineMessage),
+      onOfflineSummary((summary) => setOfflineMessage(formatOfflineSummary(summary))),
+      onWindowClosed((gameId) => setWindowOpen(gameId, false)),
+    ];
     if (isTauriRuntime()) {
       invoke<OfflineSummaryPayload[]>("take_offline_summaries")
         .then((summaries) => {
@@ -68,11 +65,8 @@ export function HubApp() {
         })
         .catch(() => {});
     }
-    onWindowClosed((gameId) => setWindowOpen(gameId, false)).then((fn) => { cleanupClosed = fn; });
     return () => {
-      cleanupOffline?.();
-      cleanupOfflineSummary?.();
-      cleanupClosed?.();
+      subscriptions.forEach((subscription) => subscription.then((stop) => stop()));
     };
   }, [hydrate, setOfflineMessage, setWindowOpen]);
 

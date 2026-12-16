@@ -1,3 +1,4 @@
+mod cycles;
 pub mod grocery_line;
 pub mod paint_dry;
 pub mod plant_grow;
@@ -7,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -116,7 +117,8 @@ impl RuntimeInner {
             changed = true;
         }
         if crystals > 0 {
-            self.data.hub.crystals.count += crystals;
+            let count = &mut self.data.hub.crystals.count;
+            *count = count.saturating_add(crystals);
             changed = true;
         }
         changed
@@ -139,7 +141,7 @@ impl RuntimeInner {
                     first_acquired_at: now,
                     last_acquired_at: now,
                 });
-            entry.count += count;
+            entry.count = entry.count.saturating_add(*count);
             entry.last_acquired_at = now;
         }
         true
@@ -260,12 +262,14 @@ impl RuntimeInner {
         let is_sleep = step.kind == ElapsedKind::SleepOrOffline;
         let mut changed_games = Vec::new();
         let mut hub_changed = false;
+        let mut completed_cycle = false;
         let mut sleep_summaries = Vec::new();
 
         // Water boil automatically resets and preserves elapsed time across cycles,
         // whether its presentation window is open or not.
         if self.is_game_unlocked("water-boil") {
             let res = self.data.games.water_boil.advance(step.delta_ms, now_wall);
+            completed_cycle |= res.completed;
 
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
@@ -285,6 +289,7 @@ impl RuntimeInner {
         // paint-dry
         if self.is_game_unlocked("paint-dry") {
             let res = self.data.games.paint_dry.advance(step.delta_ms, now_wall);
+            completed_cycle |= res.completed;
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
             }
@@ -303,6 +308,7 @@ impl RuntimeInner {
         // plant-grow
         if self.is_game_unlocked("plant-grow") {
             let res = self.data.games.plant_grow.advance(step.delta_ms, now_wall);
+            completed_cycle |= res.completed;
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
             }
@@ -351,6 +357,7 @@ impl RuntimeInner {
         if let Some(dev_wb) = self.data.games.dev_instant.as_mut() {
             dev_wb.heater_watts = 50_000.0;
             let res = dev_wb.advance(step.delta_ms, now_wall);
+            completed_cycle |= res.completed;
             if self.credit_rewards(res.gold_earned, res.crystals_earned) {
                 hub_changed = true;
             }
@@ -358,7 +365,9 @@ impl RuntimeInner {
         }
 
         self.ticks_since_flush += 1;
-        if hub_changed || is_sleep || self.ticks_since_flush >= 10 {
+        // The checkout lane earns fractional gold every tick. Include it in
+        // the next unified checkpoint without forcing a disk sync per second.
+        if completed_cycle || is_sleep || self.ticks_since_flush >= 10 {
             self.flush();
         }
 
@@ -410,7 +419,33 @@ impl RuntimeInner {
 pub struct SimRuntime {
     pub inner: Arc<Mutex<RuntimeInner>>,
     pub clock: Arc<dyn Clock>,
-    shutdown: Arc<AtomicBool>,
+    worker: Mutex<Option<SimWorker>>,
+}
+
+struct SimWorker {
+    stop: mpsc::Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl SimWorker {
+    fn start(mut tick: impl FnMut() + Send + 'static) -> Self {
+        let (stop, receiver) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                receiver.recv_timeout(Duration::from_secs(1))
+            {
+                tick();
+            }
+        });
+        Self { stop, thread }
+    }
+
+    fn stop(self) {
+        let _ = self.stop.send(());
+        if self.thread.join().is_err() {
+            eprintln!("Simulation worker panicked");
+        }
+    }
 }
 
 impl SimRuntime {
@@ -420,13 +455,17 @@ impl SimRuntime {
         Self {
             inner,
             clock,
-            shutdown: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
         }
     }
 
     /// Loads `runtime_state.json` (or migrates from v0.3.3 `hub.json` + `saves/*.json`),
     /// reconciles offline progress, and starts the 1 Hz background simulation thread.
     pub fn start(&self, app: &AppHandle) {
+        let mut worker = self.worker.lock().unwrap();
+        if worker.is_some() {
+            return;
+        }
         if let Ok(data_dir) = app.path().app_data_dir() {
             let state_path = data_dir.join("runtime_state.json");
             let loaded_data = load_or_migrate(&data_dir, &state_path, self.clock.now_wall_ms());
@@ -448,48 +487,44 @@ impl SimRuntime {
 
         let inner = Arc::clone(&self.inner);
         let clock = Arc::clone(&self.clock);
-        let shutdown = Arc::clone(&self.shutdown);
         let handle = app.clone();
 
-        std::thread::spawn(move || {
-            while !shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(1));
-                if shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                let (events, hub_snapshot, sleep_summaries) = {
-                    let mut guard = inner.lock().unwrap();
-                    let (changed_games, hub_changed, summaries) = guard.step_all(clock.as_ref());
-                    let mut events = Vec::new();
-                    for id in changed_games {
-                        if let Some(state) = guard.game_state_json(&id) {
-                            events.push(GameStateEvent { game_id: id, state });
-                        }
+        *worker = Some(SimWorker::start(move || {
+            let (events, hub_snapshot, sleep_summaries) = {
+                let mut guard = inner.lock().unwrap();
+                let (changed_games, hub_changed, summaries) = guard.step_all(clock.as_ref());
+                let mut events = Vec::new();
+                for id in changed_games {
+                    if let Some(state) = guard.game_state_json(&id) {
+                        events.push(GameStateEvent { game_id: id, state });
                     }
-                    let hub_snapshot = if hub_changed {
-                        Some(guard.data.hub.clone())
-                    } else {
-                        None
-                    };
-                    (events, hub_snapshot, summaries)
+                }
+                let hub_snapshot = if hub_changed {
+                    Some(guard.data.hub.clone())
+                } else {
+                    None
                 };
+                (events, hub_snapshot, summaries)
+            };
 
-                for ev in events {
-                    let _ = handle.emit("game-state-updated", &ev);
-                }
-                if let Some(hub) = hub_snapshot {
-                    let _ = handle.emit("hub-state-updated", &hub);
-                }
-                for s in sleep_summaries {
-                    let _ = handle.emit("offline-summary", &s);
-                }
+            for ev in events {
+                let _ = handle.emit("game-state-updated", &ev);
             }
-        });
+            if let Some(hub) = hub_snapshot {
+                let _ = handle.emit("hub-state-updated", &hub);
+            }
+            for s in sleep_summaries {
+                let _ = handle.emit("offline-summary", &s);
+            }
+        }));
     }
 
     pub fn stop_and_flush(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        // Wake the worker immediately and let any in-flight tick finish
+        // before taking the state lock for the final unified checkpoint.
+        if let Some(worker) = self.worker.lock().unwrap().take() {
+            worker.stop();
+        }
         let mut guard = self.inner.lock().unwrap();
         guard.flush();
     }
@@ -878,6 +913,141 @@ mod tests {
         assert!((rt2.data.games.water_boil.current_temp - expected_temp).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkout_credits_each_tick_but_checkpoints_with_the_other_games() {
+        let clock = MockClock::new(0, 1_700_000_000_000);
+        let mut rt = RuntimeInner::new(&clock, None);
+        rt.data.hub.unlocked_game_ids.push("amusement-park".into());
+        for tick in 1..=10 {
+            clock.advance_both(1_000);
+            assert!(rt.step_all(&clock).1);
+            assert_eq!(rt.ticks_since_flush, tick % 10);
+            assert!((rt.data.hub.gold.balance - tick as f64 / 15.0).abs() < 1e-10);
+        }
+        rt.data.games.water_boil.current_temp = 99.99;
+        clock.advance_both(1_000);
+        rt.step_all(&clock);
+        assert_eq!(rt.ticks_since_flush, 0, "boil must checkpoint the entire ledger");
+        assert!((rt.data.hub.gold.balance - (5.0 + 11.0 / 15.0)).abs() < 1e-10);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn throttled_awake_ticks_give_the_same_rewards_as_focused_ticks() {
+        fn simulate(step_ms: u64) -> RuntimeData {
+            let clock = MockClock::new(0, 1_700_000_000_000);
+            let mut rt = RuntimeInner::new(&clock, None);
+            rt.data.hub.unlocked_game_ids.extend([
+                "amusement-park".into(),
+                "plant-grow".into(),
+                "paint-dry".into(),
+            ]);
+            for _ in 0..600_000 / step_ms {
+                clock.advance_both(step_ms);
+                rt.step_all(&clock);
+            }
+            rt.data
+        }
+        let focused = simulate(1_000);
+        let hidden = simulate(10_000);
+        let served = |data: &RuntimeData| data.games.amusement_park.total_served;
+        assert!((served(&hidden) - served(&focused)).abs() < 1e-9);
+        assert!((hidden.hub.gold.balance - focused.hub.gold.balance).abs() < 1e-9);
+        assert_eq!(hidden.games.plant_grow.total_completions, 6);
+        assert_eq!(hidden.hub.artifacts.entries["plant-grow:ryegrass"].count, 6);
+    }
+
+    #[test]
+    fn eight_hour_catch_up_counts_every_plant_at_an_exact_boundary() {
+        let mut plant = PlantGrowState {
+            condition_multiplier: 100.0,
+            ..Default::default()
+        };
+        let res = plant.advance(OFFLINE_SIM_CAP_MS, OFFLINE_SIM_CAP_MS);
+        assert_eq!(plant.total_completions, 32_000);
+        assert_eq!(res.artifacts["plant-grow:ryegrass"], 32_000);
+        assert_eq!(res.gold_earned, 192_000.0);
+        assert!(plant.progress.abs() < 1e-9);
+    }
+
+    #[test]
+    fn quit_joins_the_worker_and_saves_unflushed_checkout_credit_once() {
+        let dir = std::env::temp_dir().join(format!("wg_quit_{}", std::process::id()));
+        let path = dir.join("runtime_state.json");
+        let clock = Arc::new(MockClock::new(0, 1_700_000_000_000));
+        let rt = SimRuntime::new();
+        let mut initial = RuntimeInner::new(clock.as_ref(), Some(path.clone()));
+        initial.data.hub.unlocked_game_ids.push("amusement-park".into());
+        *rt.inner.lock().unwrap() = initial;
+        let (done, tick) = mpsc::channel();
+        let inner = Arc::clone(&rt.inner);
+        let worker_clock = Arc::clone(&clock);
+        *rt.worker.lock().unwrap() = Some(SimWorker::start(move || {
+            worker_clock.advance_both(1_000);
+            inner.lock().unwrap().step_all(worker_clock.as_ref());
+            done.send(()).unwrap();
+        }));
+        tick.recv_timeout(Duration::from_secs(5)).unwrap();
+        rt.stop_and_flush();
+        assert_eq!(tick.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        let mut restored = RuntimeInner::new(clock.as_ref(), None);
+        restored.data = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(restored.reconcile_offline(clock.as_ref()).is_empty());
+        assert_eq!(restored.data.hub.gold.balance, 2.0 / 30.0);
+        assert_eq!(restored.data.games.amusement_park.total_served, 1.0 / 30.0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn capped_sleep_persists_a_single_reward_for_each_completion() {
+        let clock = MockClock::new(0, 1_700_000_000_000);
+        let mut rt = RuntimeInner::new(&clock, None);
+        rt.data.hub.unlocked_game_ids.extend(["plant-grow".into(), "paint-dry".into()]);
+        rt.data.games.plant_grow.apply_upgrade("what-oak");
+        rt.data.games.plant_grow.progress = 0.9;
+        rt.data.games.paint_dry.apply_upgrade("what-enamel");
+        rt.data.games.paint_dry.progress = 0.99;
+        clock.advance_wall_only(2 * OFFLINE_SIM_CAP_MS);
+        let (_, _, summaries) = rt.step_all(&clock);
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().all(|s| s.elapsed_ms == OFFLINE_SIM_CAP_MS));
+        let data = serde_json::to_vec(&rt.data).unwrap();
+        let mut restored = RuntimeInner::new(&clock, None);
+        restored.data = serde_json::from_slice(&data).unwrap();
+        assert!(restored.reconcile_offline(&clock).is_empty());
+        assert_eq!(restored.data.games.water_boil.total_boils, 8);
+        assert_eq!(restored.data.hub.gold.balance, 1040.0);
+        assert_eq!(restored.data.hub.crystals.count, 2);
+        assert_eq!(restored.data.hub.artifacts.entries["plant-grow:oak"].count, 1);
+    }
+
+    #[test]
+    fn full_saved_ledgers_cannot_wrap_during_reconciliation() {
+        let clock = MockClock::new(0, 1_700_000_000_000);
+        let mut rt = RuntimeInner::new(&clock, None);
+        rt.data.hub.crystals.count = u32::MAX;
+        rt.credit_rewards(1.0, 1);
+        rt.credit_artifacts(&HashMap::from([("plant-grow:oak".into(), u32::MAX)]), 1);
+        rt.credit_artifacts(&HashMap::from([("plant-grow:oak".into(), 1)]), 2);
+        assert_eq!(rt.data.hub.crystals.count, u32::MAX);
+        assert_eq!(rt.data.hub.artifacts.entries["plant-grow:oak"].count, u32::MAX);
+    }
+
+    #[test]
+    fn invalid_saved_rates_cannot_spin_or_mint_rewards() {
+        for rate in [0.0, -1.0, f64::INFINITY, f64::NAN, 1e100] {
+            assert!(cycles::advance_cycles(0.5, rate, OFFLINE_SIM_CAP_MS).is_none());
+        }
+        let mut games = RuntimeGames::default();
+        games.water_boil.heater_watts = 1e100;
+        games.paint_dry.air_velocity = 1e100;
+        games.plant_grow.condition_multiplier = 1e100;
+        assert!(!games.water_boil.advance(1_000, 1_000).completed);
+        assert!(!games.paint_dry.advance(1_000, 1_000).completed);
+        assert!(!games.plant_grow.advance(1_000, 1_000).completed);
     }
 
     #[test]

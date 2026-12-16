@@ -4,6 +4,8 @@ use crate::sim::water_boil::SimStepResult;
 
 const BAGGER_SPEEDUP: f64 = 0.85;
 const WEEKLY_AD_BOOST: f64 = 1.3;
+// Both stackable upgrades have three levels in groceryLineEngine.ts.
+const MAX_UPGRADE_LEVEL: usize = 3;
 
 struct LaneDef {
     arrival_rate: f64,
@@ -77,7 +79,11 @@ impl Default for GroceryLineState {
 
 impl GroceryLineState {
     fn upgrade_level(&self, id: &str) -> i32 {
-        self.owned_upgrade_ids.iter().filter(|x| x.as_str() == id).count() as i32
+        self.owned_upgrade_ids
+            .iter()
+            .filter(|x| x.as_str() == id)
+            .take(MAX_UPGRADE_LEVEL)
+            .count() as i32
     }
 
     fn params(&self) -> (f64, f64, f64, f64, f64) {
@@ -124,7 +130,7 @@ impl GroceryLineState {
         }
         let elapsed_s = elapsed_ms as f64 / 1000.0;
         let (arrival_rate, pareto_scale, pareto_alpha, _, gold_per_shopper) = self.params();
-        let current_queue = self.queue_length.max(0.0).floor() as u32;
+        let current_queue = self.queue_length.clamp(0.0, 1_000_000.0).floor() as u32;
         let r = calculate_grocery_line_offline(
             elapsed_s,
             arrival_rate,
@@ -185,5 +191,18 @@ mod tests {
         let res = s.tick(60_000, 1000);
         // E[S] = 30s -> 2 shoppers/min * 2 gold = 4 gold
         assert!((res.gold_earned - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn malformed_lane_save_cannot_overflow_offline_arrivals() {
+        let mut lane = GroceryLineState {
+            owned_upgrade_ids: vec!["weekly-ad".into(); 4096],
+            queue_length: 1e100,
+            ..Default::default()
+        };
+        let result = lane.simulate_offline(28_800_000, 28_800_000);
+        assert!(result.gold_earned.is_finite());
+        assert!(lane.queue_length <= 1_000_000.0);
+        assert_eq!(lane.upgrade_level("weekly-ad"), 3);
     }
 }

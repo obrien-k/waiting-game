@@ -121,41 +121,30 @@ impl PlantGrowState {
             self.is_complete = false;
         }
 
-        let rate = self.rate_per_second();
-        if rate <= 0.0 {
+        let Some((count, fraction)) =
+            super::cycles::advance_cycles(self.progress, self.rate_per_second(), delta_ms)
+        else {
+            return PlantStepResult::default();
+        };
+        self.progress = fraction;
+        self.last_save_at = now_wall_ms;
+        if count == 0 {
             return PlantStepResult::default();
         }
 
         let v = self.variant();
-        let crystals_per_completion = if v.is_hard_mode { 1 } else { 0 };
-        let mut remaining_s = delta_ms as f64 / 1000.0;
-        let mut out = PlantStepResult::default();
-
-        while remaining_s > 0.0 {
-            let time_to_complete_s = (1.0 - self.progress).max(0.0) / rate;
-            if remaining_s + 1e-12 >= time_to_complete_s {
-                self.total_completions += 1;
-                if v.is_hard_mode {
-                    self.hard_mode_completions += 1;
-                }
-                self.lifetime_gold += v.gold_per_completion;
-                out.gold_earned += v.gold_per_completion;
-                out.crystals_earned += crystals_per_completion;
-                *out.artifacts
-                    .entry(format!("plant-grow:{}", v.id))
-                    .or_insert(0) += 1;
-                out.completed = true;
-                self.progress = 0.0;
-                self.is_complete = false;
-                remaining_s = (remaining_s - time_to_complete_s).max(0.0);
-            } else {
-                self.progress += rate * remaining_s;
-                remaining_s = 0.0;
-            }
+        let gold = v.gold_per_completion * f64::from(count);
+        self.total_completions = self.total_completions.saturating_add(u64::from(count));
+        if v.is_hard_mode {
+            self.hard_mode_completions = self.hard_mode_completions.saturating_add(u64::from(count));
         }
-
-        self.last_save_at = now_wall_ms;
-        out
+        self.lifetime_gold += gold;
+        PlantStepResult {
+            gold_earned: gold,
+            crystals_earned: if v.is_hard_mode { count } else { 0 },
+            artifacts: HashMap::from([(format!("plant-grow:{}", v.id), count)]),
+            completed: true,
+        }
     }
 
     pub fn reset(&mut self, now_wall_ms: u64) {

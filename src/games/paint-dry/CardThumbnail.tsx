@@ -26,7 +26,7 @@ export function PaintDryCardThumbnail({ state: rawState }: { state: unknown }) {
       </div>
       <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden">
         <div
-          className="h-full rounded-full transition-all duration-300"
+          className="h-full rounded-full"
           style={{ width: `${pct}%`, backgroundColor: fillColor }}
         />
       </div>

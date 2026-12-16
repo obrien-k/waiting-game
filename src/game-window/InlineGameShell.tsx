@@ -3,9 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { MiniGamePlugin, PluginComponentProps } from "@/engine/types";
 import { useHubStore } from "@/store/hubStore";
 import { saveGame, loadGame } from "@/engine/saveLoad";
-import { broadcastTick, onGameStateUpdated } from "@/engine/eventBus";
 import {
-  fetchNativeGameState,
+  watchNativeGame,
   isRustManagedGame,
   setNativeGameWindowOpen,
 } from "@/engine/nativeSim";
@@ -34,28 +33,14 @@ export function InlineGameShell({ plugin }: Props) {
 
   useEffect(() => {
     if (rustManaged) {
-      let unlisten: (() => void) | null = null;
-      let cancelled = false;
       setNativeGameWindowOpen(plugin.id, true);
-      fetchNativeGameState(plugin.id).then((rustState) => {
-        if (cancelled) return;
-        setState(rustState);
-        stateRef.current = rustState;
+      const stop = watchNativeGame(plugin.id, (next) => {
+        stateRef.current = next;
+        setState(next);
         setLoaded(true);
       });
-      onGameStateUpdated(({ gameId, state: next }) => {
-        if (gameId === plugin.id) {
-          stateRef.current = next;
-          setState(next);
-          broadcastTick(plugin.id, next);
-        }
-      }).then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      });
       return () => {
-        cancelled = true;
-        unlisten?.();
+        stop();
         setNativeGameWindowOpen(plugin.id, false);
       };
     }

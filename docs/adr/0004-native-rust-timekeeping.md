@@ -41,6 +41,7 @@ We inject a `Clock` trait (`now_mono_ms()`, `now_wall_ms()`) and apply the follo
 2. **OS sleep detected while open** (`wall_delta > mono_delta + 5_000 ms`, e.g. macOS/Linux sleep):
    - Advance via offline/sleep reconciliation using `min(wall_delta, OFFLINE_SIM_CAP_MS)` (8 hours = `28_800_000 ms`).
 3. **Large monotonic gap while open** (`mono_delta > 5_000 ms`, e.g. Windows QPC advancing across sleep or severe process suspension):
+   - On macOS, when both clocks continue advancing together for less than eight hours, use the active calculation. App Nap can delay a tick by several seconds while the system is awake. Calling the offline checkout model on each delay rounds away fractional service. Wall-only sleep gaps still follow rule 2.
    - **Ambiguous case:** Without OS power-broadcast hooks (`WM_POWERBROADCAST`), Windows QPC advancing by 2 hours with `wall_delta ≈ 2 hours` is indistinguishable from a 2-hour thread stall.
    - **Fallback behavior:** Conservatively treat any single tick gap `> 5_000 ms` as sleep/suspension reconciliation, advancing by `min(min(wall_delta, mono_delta), OFFLINE_SIM_CAP_MS)` (or `min(mono_delta, OFFLINE_SIM_CAP_MS)` if `wall_delta == 0` due to backward clock adjustment).
 4. **Backward wall-clock adjustment (`now_wall < prev_wall`)**:
@@ -53,13 +54,15 @@ We inject a `Clock` trait (`now_mono_ms()`, `now_wall_ms()`) and apply the follo
    - **App closed:** On startup, `offline_elapsed = clamp(now_wall - last_accounted_wall_ms, 0, OFFLINE_SIM_CAP_MS)`.
    - **App open, OS awake:** Driven by `mono_delta` at 1 Hz; **not** subject to the 8-hour offline cap.
 
-### 3. Completion & Reset Semantics
+### 3. Progression, windows and shutdown
 
-To preserve existing economic balance and player expectations:
-- **Foreground / open window (active ticks, `delta <= 5_000 ms`)**: `water-boil`, `paint-dry`, and `plant-grow` halt at `isBoiling = true` / `isComplete = true` until the player clicks Reset (preserving the tactile completion state).
-- **Sleep / offline reconciliation (`gap > 5_000 ms`)**: Completed cycles auto-reset (`reset` and continue simulating the remaining offline window), matching existing `calculateOfflineProgress` balance.
-- **Background (app open, no window open for that game)**: Same as active ticks? *Note: By default, games with no open window auto-reset on completion during background ticks so leaving the app open in the Hub does not under-earn compared to closing the app; open windows halt at completion until Reset. (Flagged as a product-level confirmation item.)*
-- **Locked games**: Games not in `unlocked_game_ids` (except free starter `water-boil` and dev fixtures) are never ticked or reconciled.
+Rust advances every unlocked Wait regardless of focus or visibility. Water, paint and plants automatically restart on completion. Rust calculates the number of whole cycles and carries the remainder into the next cycle, including during capped catch-up. Locked Waits earn nothing.
+
+Each visible WebView shares one native game subscription among its views. Hidden WebViews unsubscribe from game and balance updates and fetch fresh snapshots when shown. Closing a pop-out leaves simulation running while another window remains open. Closing the hub first also leaves any pop-outs running.
+
+The checkout lane credits fractional gold in memory on every tick. The lane and ledger share the next unified checkpoint, at most ten simulation ticks apart. Discrete completions, player mutations and sleep reconciliation still flush immediately. An abrupt process loss can leave up to one checkpoint interval for startup reconciliation under the existing offline rules.
+
+Closing the final window or explicitly quitting exits the app. On normal exit Rust wakes and joins the single simulation worker before writing the final unified checkpoint. No resident simulation is intended after exit. Startup applies the existing eight-hour offline cap.
 
 ### 4. Third-Party (Tier-2) Plugins
 

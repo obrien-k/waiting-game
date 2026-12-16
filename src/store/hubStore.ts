@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createLedger } from "@/engine/currency";
+import { whileVisible } from "@/engine/nativeSim";
 import { onGoldEarned, onCrystalEarned, onArtifactEarned } from "@/engine/eventBus";
 import { deleteSave } from "@/engine/saveLoad";
 import { useGameRegistry } from "@/store/gameRegistry";
@@ -154,18 +155,43 @@ let creditListenersStarted = false;
 // window — it only mirrors balances, it never credits. Every window that shows
 // gold (including game pop-outs) must call this, or its balance freezes at the
 // value it read on mount.
-export async function startHubStateSync() {
+export function startHubStateSync() {
   if (stateSyncStarted) return;
   stateSyncStarted = true;
 
-  await listen<HubStateData>("hub-state-updated", (event) => {
-    useHubStore.setState({
-      gold: event.payload.gold,
-      crystals: event.payload.crystals,
-      artifacts: event.payload.artifacts ?? EMPTY_ARTIFACT_LEDGER,
-      installedGameIds: event.payload.installedGameIds,
-      unlockedGameIds: new Set(event.payload.unlockedGameIds ?? []),
+  // Mount already hydrates the store. Subscribe again on restore and
+  // refresh once to cover rewards earned while this WebView was hidden.
+  let refresh = document.hidden;
+  whileVisible(() => {
+    let active = true;
+    let updated = false;
+    const subscription = listen<HubStateData>("hub-state-updated", (event) => {
+      if (!active) return;
+      updated = true;
+      applyHubState(event.payload);
     });
+    if (refresh) {
+      subscription.then(async () => {
+        if (!active) return;
+        const state = await invoke<HubStateData>("get_hub_state");
+        if (active && !updated) applyHubState(state);
+      }).catch((error) => console.error("Failed to refresh hub", error));
+    }
+    refresh = true;
+    return () => {
+      active = false;
+      subscription.then((stop) => stop());
+    };
+  });
+}
+
+function applyHubState(state: HubStateData) {
+  useHubStore.setState({
+    gold: state.gold,
+    crystals: state.crystals,
+    artifacts: state.artifacts ?? EMPTY_ARTIFACT_LEDGER,
+    installedGameIds: state.installedGameIds,
+    unlockedGameIds: new Set(state.unlockedGameIds ?? []),
   });
 }
 
@@ -173,7 +199,7 @@ export async function startHubStateSync() {
 // one window — game windows emit `gold-earned`, and if they also listened here
 // each earning would be credited twice.
 export async function startGoldListener() {
-  await startHubStateSync();
+  startHubStateSync();
 
   if (creditListenersStarted) return;
   creditListenersStarted = true;

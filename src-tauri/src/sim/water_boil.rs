@@ -73,40 +73,23 @@ impl WaterBoilState {
             self.is_boiling = false;
         }
 
-        let mass_kg = self.pot_volume_liters.max(0.1);
-        let rate_c_per_s = self.heater_watts / (mass_kg * SPECIFIC_HEAT);
-        if rate_c_per_s <= 0.0 {
+        let range = BOIL_TEMP - START_TEMP;
+        let progress = (self.current_temp - START_TEMP) / range;
+        let rate = self.heater_watts / (self.pot_volume_liters.max(0.1) * SPECIFIC_HEAT * range);
+        let Some((boils, fraction)) = super::cycles::advance_cycles(progress, rate, delta_ms) else {
+            return SimStepResult::default();
+        };
+        let gold = gold_per_boil(self.pot_volume_liters) * f64::from(boils);
+        if !gold.is_finite() || self.pot_volume_liters <= 0.0 {
             return SimStepResult::default();
         }
-
-        let mut remaining_s = delta_ms as f64 / 1000.0;
-        let mut total_gold = 0.0;
-        let mut any_completed = false;
-        let boil_gold = gold_per_boil(self.pot_volume_liters);
-
-        while remaining_s > 0.0 {
-            let temp_needed = (BOIL_TEMP - self.current_temp).max(0.0);
-            let time_to_boil_s = temp_needed / rate_c_per_s;
-
-            if remaining_s + 1e-12 >= time_to_boil_s {
-                self.total_boils += 1;
-                total_gold += boil_gold;
-                any_completed = true;
-                self.current_temp = START_TEMP;
-                self.is_boiling = false;
-                self.last_save_at = now_wall_ms;
-                remaining_s = (remaining_s - time_to_boil_s).max(0.0);
-            } else {
-                self.current_temp += rate_c_per_s * remaining_s;
-                remaining_s = 0.0;
-            }
-        }
-
+        self.total_boils = self.total_boils.saturating_add(u64::from(boils));
+        self.current_temp = START_TEMP + fraction * range;
         self.last_save_at = now_wall_ms;
         SimStepResult {
-            gold_earned: total_gold,
+            gold_earned: gold,
             crystals_earned: 0,
-            completed: any_completed,
+            completed: boils > 0,
         }
     }
 

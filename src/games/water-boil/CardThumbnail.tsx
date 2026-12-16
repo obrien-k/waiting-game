@@ -41,7 +41,7 @@ export function CardThumbnail({ state: rawState }: { state: unknown }) {
           {/* glass window + water */}
           <rect x="8" y="13" width="10" height={winH} rx="2" fill="#0b1220" />
           <g clipPath="url(#miniGlass)">
-            <rect x="8" y={13 + winH - fillH} width="10" height={fillH} fill={fillColor} style={{ transition: "all 0.3s" }} />
+            <rect x="8" y={13 + winH - fillH} width="10" height={fillH} fill={fillColor} />
           </g>
         </svg>
 
@@ -61,7 +61,7 @@ export function CardThumbnail({ state: rawState }: { state: unknown }) {
       {/* Progress bar */}
       <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden">
         <div
-          className="h-full rounded-full transition-all duration-300"
+          className="h-full rounded-full"
           style={{ width: `${fraction * 100}%`, backgroundColor: fillColor }}
         />
       </div>

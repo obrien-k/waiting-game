@@ -1,4 +1,5 @@
 import { useHubStore } from "@/store/hubStore";
+import { useShallow } from "zustand/react/shallow";
 import { GameCard } from "./GameCard";
 
 interface Props {
@@ -6,7 +7,7 @@ interface Props {
 }
 
 export function GameGrid({ onFocus }: Props) {
-  const installedGameIds = useHubStore((s) => s.installedGameIds);
+  const installedGameIds = useHubStore(useShallow((s) => s.installedGameIds));
 
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
