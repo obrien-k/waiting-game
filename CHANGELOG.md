@@ -15,7 +15,22 @@ Tracked as GitHub issues — see the [Steam/Workshop readiness milestone](https:
 - `steam` Cargo feature, optional `steamworks` dependency, and `src-tauri/src/steam/` skeleton.
 - `tauri-plugin-single-instance` for Steam relaunch / overlay.
 - Asset-location convention (`src/assets/` vs `src-tauri/resources/`).
-- Derive the UI version footer (`HubApp.tsx`) from the package manifest so it stops drifting on each release.
+
+## [0.4.0] - 2026-12-16
+
+### Changed
+
+- All unlocked Waits keep running while the app is open, even when minimized. Water, paint and plants automatically start the next cycle and carry over any extra time.
+- Closing the last window or choosing Quit saves progress and exits. Returning after sleep or reopening the app grants up to eight hours of catch-up.
+
+### Fixed
+
+- Reduced CPU use in the hub and minimized windows, and cut frequent disk writes from Waiting in Line.
+- Preserved fractional checkout progress when macOS slows down background updates. Fixed missed or duplicate rewards across completion and wake-up boundaries.
+
+### Migration
+
+- The first launch imports existing progress into `runtime_state.json`. Rust now saves built-in Waits, balances and collections together. The original save files remain on disk.
 
 ## [0.3.3] - 2026-12-04
 
@@ -114,7 +129,8 @@ Tracked as GitHub issues — see the [Steam/Workshop readiness milestone](https:
 
 - Initial implementation: Tauri v2 hub window with pop-out floating game windows, the `water-boil` reference mini-game, the `MiniGamePlugin` system, 250 ms `setInterval` ticker, cross-window broadcast/event channels, and the AppData save/load system with offline-progress calculation.
 
-[Unreleased]: https://github.com/obrien-k/waiting-game/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/obrien-k/waiting-game/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/obrien-k/waiting-game/compare/v0.3.3...v0.4.0
 [0.3.0]: https://github.com/obrien-k/waiting-game/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/obrien-k/waiting-game/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/obrien-k/waiting-game/compare/v0.2.1...v0.2.2

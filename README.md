@@ -20,7 +20,7 @@ Built with [Tauri v2](https://tauri.app), [React 18](https://react.dev), [TypeSc
 | **Waiting for Water to Boil** | a watched pot never boils | Real thermodynamics: `Q = m·c·ΔT`, pots and heaters in litres and watts. Gold per boil scales with volume², so bigger pots improve your *rate*, not just the payout. |
 | **Waiting for Paint to Dry** | like watching paint dry | An evaporation model — saturation vapour pressure, convective mass transfer, film thickness. Upgrades set *real conditions* (airflow, humidity, heat), not multipliers. |
 | **Waiting for a Plant to Grow** | like watching grass grow | Species from ryegrass to a two-day oak. Grown plants join your **Garden**, a collection shelf in the hub. |
-| **Waiting in Line** | the other line always moves faster | A stochastic M/G/1 queue (Poisson arrivals, Pareto service times) simulated in Rust — manage rides, heat, and crowds. |
+| **Waiting in Line** | the other line always moves faster | Manage a grocery checkout with three lanes, bagger upgrades and weekly ads. Rust models shopper arrivals and service times. |
 
 Shared systems: **Gold ◈** buys upgrades along two axes per game (*what* you're waiting for, *how* fast it goes). **Crystals 💎** are a prestige currency — exactly one per hard-mode completion, and hard modes are fixed real-time grinds (the two-day oak takes two days, no matter what you own). Collections (Garden, Menagerie, Cabinet, Trophy Shelf) reveal themselves in the hub as you fill them. Progress continues while the app is closed — every game computes offline progress on load.
 
@@ -98,7 +98,7 @@ interface MiniGamePlugin {
 
 4. **Register in two files**: add the plugin to `BUILTIN_PLUGINS` in `src/store/gameRegistry.ts` and its id to `DEFAULT_INSTALLED_GAME_IDS` in `src/store/hubStore.ts`.
 
-Rules the engine enforces (`assertPlugin` at load): JSON-serializable state, `ownedUpgradeIds: string[]` on state, tick caps from `src/engine/pluginValidation.ts`, hard-mode variants ≥ 2 days. The tick loop is `setInterval` at 250 ms (not rAF — it must keep ticking in unfocused windows).
+`assertPlugin` checks for JSON-serializable state, `ownedUpgradeIds: string[]`, tick caps from `src/engine/pluginValidation.ts` and hard-mode variants lasting at least two days. Built-in Waits also need a Rust implementation in `src-tauri/src/sim/` and registration in `src/engine/nativeSim.ts`. See [ADR 0004](docs/adr/0004-native-rust-timekeeping.md).
 
 ### Third-party / workshop plugins
 
@@ -115,7 +115,7 @@ Two window types share one codebase — `main.tsx` checks the Tauri window label
 | `main` (hub) | game grid, live card previews, collection shelves, big-screen view | `src/hub/` |
 | `game-<id>` (pop-outs) | one Wait in a frameless always-on-top window | `src/game-window/` |
 
-Cross-window traffic: `BroadcastChannel` for high-frequency tick previews and gold display sync; Tauri events for crediting (gold/crystals/artifacts) and lifecycle. Gold and crystal ledgers live in Rust (`src-tauri/src/state.rs`) — the single writer across all windows. Saves go to `AppData` (`saves/<gameId>.json` + `hub.json`), auto-saved every 30 s and on window close.
+Rust advances unlocked built-in Waits and credits rewards even when every window is minimized. Visible windows receive Tauri events and refresh their snapshots on restore. Rust imports legacy saves on first launch and writes game state and balances together in `AppData/runtime_state.json`. Closing the last window or choosing Quit stops the worker and saves progress. Offline catch-up is capped at eight hours.
 
 ```
 waiting-game/
@@ -134,7 +134,7 @@ waiting-game/
 └── docs/adr/            # architecture decision records
 ```
 
-More depth: [CLAUDE.md](CLAUDE.md) (working notes and gotchas), [docs/adr/](docs/adr/) (decisions), [CHANGELOG.md](CHANGELOG.md).
+See [AGENTS.md](AGENTS.md) for contributor guidance, [docs/adr/](docs/adr/) for design decisions and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ---
 
