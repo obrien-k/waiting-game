@@ -8,7 +8,7 @@ on:
     tags:
       - 'v*'
   # Manual re-run. Dispatch against a TAG ref, e.g.
-  #   gh workflow run build.yml --ref v0.3.0
+  #   gh workflow run build.yml --ref v0.4.1
   # The job below is guarded to tags, so a dispatch against a branch is a no-op.
   workflow_dispatch:
 
@@ -18,16 +18,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-tauri:
-    # Release only ever from a tag — never a branch. This guardrail is what stops
-    # a stray dispatch from cutting a "main" release or building a stale version.
-    if: startsWith(github.ref, 'refs/tags/')
+  # All platforms attach to the same draft, regardless of which finishes first.
+  prepare-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release-id: ${{ steps.draft.outputs.id }}
+    steps:
+      - name: Create or reuse the tag's draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft); then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+              --title "The Waiting Game $GITHUB_REF_NAME" \
+              --notes "Download the installer for your platform from the assets below."
+            draft=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft)
+          fi
+          if ! jq -e '.isDraft' <<< "$draft" >/dev/null; then
+            echo "::error::This tag is already published. Use a new version tag."
+            exit 1
+          fi
+          release_id=$(jq -er '.databaseId' <<< "$draft")
+          echo "id=$release_id" >> "$GITHUB_OUTPUT"
 
+  build-tauri:
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
-        # One build per OS.
-        platform: [macos-latest, ubuntu-22.04, windows-latest]
+        platform: [ubuntu-22.04, windows-latest]
 
     runs-on: ${{ matrix.platform }}
 
@@ -41,7 +65,7 @@ jobs:
         with:
           # Pin to the ref that triggered the run so a dispatch can never silently
           # build whatever happens to be on the default branch.
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           lfs: true
 
       - name: Setup Node.js
@@ -52,10 +76,6 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Install macOS universal targets
-        if: matrix.platform == 'macos-latest'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       # Linux needs GTK/WebKit to compile the Tauri shell.
       - name: Install Linux dependencies
@@ -72,13 +92,55 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          # The tag that triggered this run — the release attaches to THIS tag and
-          # is named after it. tauri-action reuses the existing tag; it does not
-          # move or re-create it.
+          releaseId: ${{ needs.prepare-release.outputs.release-id }}
           tagName: ${{ github.ref_name }}
-          releaseName: 'The Waiting Game ${{ github.ref_name }}'
-          releaseBody: 'Download the installer for your platform from the assets below.'
-          # Draft so it doesn't notify watchers — review, then publish by hand.
           releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.platform == 'macos-latest' && '--target universal-apple-darwin' || '' }}
+
+  build-macos:
+    needs: prepare-release
+    runs-on: macos-latest
+    environment: macos-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          lfs: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - run: npm ci
+
+      - name: Compile the universal app without signing credentials
+        run: npm run tauri build -- --target universal-apple-darwin --ci --no-bundle
+
+      # See docs/macos-signing.md for the environment and credential formats.
+      - name: Sign, notarize and verify the app and disk image
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: bash scripts/sign-macos.sh
+
+      - name: Attach verified Mac downloads to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release-id }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft)
+          jq -e --arg id "$RELEASE_ID" '.isDraft and (.databaseId | tostring) == $id' <<< "$draft"
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            "$RUNNER_TEMP/mac-release/"*.dmg "$RUNNER_TEMP/mac-release/"*.app.tar.gz
